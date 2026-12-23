@@ -1,5 +1,7 @@
 # Zink DXGI Trap
 
+English | [中文](./readme_zh-Hans.md)
+
 `zink_dxgi_trap` is a Mesa Zink WGL compatibility module for Windows x64. It replaces the Vulkan WSI used by Zink, handing swapchain creation over to D3D12/DXGI, then importing the DXGI backbuffer into Vulkan as external memory. This allows Special K's DXGI-side features—OSD, HDR/color depth overrides, resolution and frame latency control—to act on Zink's frames.
 
 This project is not a Khronos Vulkan layer, nor does it include a DLL injector. It relies on an external launcher to load it in a specific order, and only implements the subset of WSI used by the current Zink path.

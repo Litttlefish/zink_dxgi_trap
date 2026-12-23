@@ -896,6 +896,10 @@ unsafe extern "system" fn surface_formats(
             format: Format::A2B10G10R10_UNORM_PACK32,
             color_space: ColorSpaceKHR::SRGB_NONLINEAR,
         },
+        SurfaceFormatKHR {
+            format: Format::R16G16B16A16_SFLOAT,
+            color_space: ColorSpaceKHR::SRGB_NONLINEAR,
+        },
     ];
     let capacity = unsafe { *p_count } as usize;
     unsafe {
