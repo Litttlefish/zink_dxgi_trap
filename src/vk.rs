@@ -165,72 +165,26 @@ unsafe fn device_function<T: Copy>(device: Device, name: &CStr) -> Result<T, Str
 }
 
 struct RelayFns {
-    create_command_pool: vk::PFN_vkCreateCommandPool,
-    allocate_command_buffers: vk::PFN_vkAllocateCommandBuffers,
-    begin_command_buffer: vk::PFN_vkBeginCommandBuffer,
-    cmd_fill_buffer: vk::PFN_vkCmdFillBuffer,
-    end_command_buffer: vk::PFN_vkEndCommandBuffer,
-    reset_command_buffer: vk::PFN_vkResetCommandBuffer,
-    create_buffer: vk::PFN_vkCreateBuffer,
-    get_buffer_memory_requirements: vk::PFN_vkGetBufferMemoryRequirements,
-    get_physical_device_memory_properties: vk::PFN_vkGetPhysicalDeviceMemoryProperties,
-    allocate_memory: vk::PFN_vkAllocateMemory,
-    bind_buffer_memory: vk::PFN_vkBindBufferMemory,
-    create_fence: vk::PFN_vkCreateFence,
-    reset_fences: vk::PFN_vkResetFences,
     queue_submit: vk::PFN_vkQueueSubmit,
-    wait_for_fences: vk::PFN_vkWaitForFences,
+    wait_semaphores: vk::PFN_vkWaitSemaphores,
 }
 
 impl RelayFns {
-    unsafe fn load(device: Device, instance: Instance) -> Result<Self, String> {
+    unsafe fn load(device: Device, _instance: Instance) -> Result<Self, String> {
         unsafe {
             Ok(Self {
-                create_command_pool: device_function(device, c"vkCreateCommandPool")?,
-                allocate_command_buffers: device_function(device, c"vkAllocateCommandBuffers")?,
-                begin_command_buffer: device_function(device, c"vkBeginCommandBuffer")?,
-                cmd_fill_buffer: device_function(device, c"vkCmdFillBuffer")?,
-                end_command_buffer: device_function(device, c"vkEndCommandBuffer")?,
-                reset_command_buffer: device_function(device, c"vkResetCommandBuffer")?,
-                create_buffer: device_function(device, c"vkCreateBuffer")?,
-                get_buffer_memory_requirements: device_function(
-                    device,
-                    c"vkGetBufferMemoryRequirements",
-                )?,
-                get_physical_device_memory_properties: instance_function(
-                    instance,
-                    c"vkGetPhysicalDeviceMemoryProperties",
-                )?,
-                allocate_memory: device_function(device, c"vkAllocateMemory")?,
-                bind_buffer_memory: device_function(device, c"vkBindBufferMemory")?,
-                create_fence: device_function(device, c"vkCreateFence")?,
-                reset_fences: device_function(device, c"vkResetFences")?,
                 queue_submit: device_function(device, c"vkQueueSubmit")?,
-                wait_for_fences: device_function(device, c"vkWaitForFences")?,
+                wait_semaphores: device_function(device, c"vkWaitSemaphores")?,
             })
         }
     }
-}
-
-const RELAY_SLOTS: usize = 8;
-
-struct RelaySlot {
-    command_buffer: vk::CommandBuffer,
-    fence: vk::Fence,
-    used: bool,
 }
 
 struct Relay {
     device: Device,
     queue: Queue,
     fns: RelayFns,
-    // The pool must outlive the command buffers allocated from it. Relay is
-    // process-lifetime, so the handle is intentionally never read again.
-    #[allow(dead_code)]
-    command_pool: vk::CommandPool,
-    slots: Vec<RelaySlot>,
-    next_slot: usize,
-    anchor_buffer: vk::Buffer,
+    last_timeline: Option<(vk::Semaphore, u64)>,
 }
 
 static RELAY: OnceLock<Mutex<Option<Relay>>> = OnceLock::new();
@@ -239,108 +193,6 @@ impl Relay {
     unsafe fn new(record: DeviceRecord, queue_record: QueueRecord) -> Result<Self, String> {
         let device = queue_record.device;
         let fns = unsafe { RelayFns::load(device, record.instance)? };
-
-        let mut command_pool = vk::CommandPool::null();
-        let pool_info = vk::CommandPoolCreateInfo::default()
-            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
-            .queue_family_index(queue_record.family);
-        let result = unsafe {
-            (fns.create_command_pool)(device, &pool_info, ptr::null(), &mut command_pool)
-        };
-        if result != VkResult::SUCCESS {
-            return Err(format!("vkCreateCommandPool failed: {result:?}"));
-        }
-
-        let mut anchor_buffer = vk::Buffer::null();
-        let buffer_info = vk::BufferCreateInfo::default()
-            .size(4)
-            .usage(vk::BufferUsageFlags::TRANSFER_DST)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let result =
-            unsafe { (fns.create_buffer)(device, &buffer_info, ptr::null(), &mut anchor_buffer) };
-        if result != VkResult::SUCCESS {
-            return Err(format!("vkCreateBuffer(relay anchor) failed: {result:?}"));
-        }
-
-        let mut requirements = vk::MemoryRequirements::default();
-        unsafe {
-            (fns.get_buffer_memory_requirements)(device, anchor_buffer, &mut requirements);
-        }
-        let mut memory_properties = vk::PhysicalDeviceMemoryProperties::default();
-        unsafe {
-            (fns.get_physical_device_memory_properties)(
-                record.physical_device,
-                &mut memory_properties,
-            );
-        }
-        let memory_type_index = (0..memory_properties.memory_type_count)
-            .find(|index| {
-                (*index < 32)
-                    && ((requirements.memory_type_bits >> *index) & 1) != 0
-                    && memory_properties.memory_types[*index as usize]
-                        .property_flags
-                        .contains(
-                            vk::MemoryPropertyFlags::HOST_VISIBLE
-                                | vk::MemoryPropertyFlags::HOST_COHERENT,
-                        )
-            })
-            .or_else(|| {
-                (0..memory_properties.memory_type_count).find(|index| {
-                    (*index < 32) && ((requirements.memory_type_bits >> *index) & 1) != 0
-                })
-            })
-            .ok_or_else(|| "no memory type for relay anchor buffer".to_owned())?;
-        let allocation = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size)
-            .memory_type_index(memory_type_index);
-        let mut memory = vk::DeviceMemory::null();
-        let result =
-            unsafe { (fns.allocate_memory)(device, &allocation, ptr::null(), &mut memory) };
-        if result != VkResult::SUCCESS {
-            return Err(format!("vkAllocateMemory(relay anchor) failed: {result:?}"));
-        }
-        let result = unsafe { (fns.bind_buffer_memory)(device, anchor_buffer, memory, 0) };
-        if result != VkResult::SUCCESS {
-            return Err(format!(
-                "vkBindBufferMemory(relay anchor) failed: {result:?}"
-            ));
-        }
-
-        let mut command_buffers = [vk::CommandBuffer::null(); RELAY_SLOTS];
-        let allocate = vk::CommandBufferAllocateInfo::default()
-            .command_pool(command_pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(RELAY_SLOTS as u32);
-        let result = unsafe {
-            (fns.allocate_command_buffers)(device, &allocate, command_buffers.as_mut_ptr())
-        };
-        if result != VkResult::SUCCESS {
-            return Err(format!(
-                "vkAllocateCommandBuffers(relay) failed: {result:?}"
-            ));
-        }
-
-        let mut slots = Vec::with_capacity(RELAY_SLOTS);
-        for command_buffer in command_buffers {
-            let mut fence = vk::Fence::null();
-            let result = unsafe {
-                (fns.create_fence)(
-                    device,
-                    &vk::FenceCreateInfo::default(),
-                    ptr::null(),
-                    &mut fence,
-                )
-            };
-            if result != VkResult::SUCCESS {
-                return Err(format!("vkCreateFence(relay) failed: {result:?}"));
-            }
-            slots.push(RelaySlot {
-                command_buffer,
-                fence,
-                used: false,
-            });
-        }
-
         info!(
             "created Vulkan relay on queue family {}",
             queue_record.family
@@ -349,90 +201,46 @@ impl Relay {
             device,
             queue: queue_record.queue,
             fns,
-            command_pool,
-            slots,
-            next_slot: 0,
-            anchor_buffer,
+            last_timeline: None,
         })
     }
 
-    /// Present 中继：等待应用的二进制 semaphores，执行锚点命令，再 signal 共享 timeline。
-    /// 提交后立即返回；D3D12 队列会等待 timeline，调用方不需要等 Vulkan fence。
+    /// Present 中继：等待应用的二进制 semaphores，然后直接 signal 共享 timeline。
+    /// 没有命令缓冲需要录制或提交，D3D12 队列负责等待该 timeline。
     unsafe fn submit_timeline(
         &mut self,
         wait_semaphores: &[vk::Semaphore],
         timeline: vk::Semaphore,
         value: u64,
     ) -> Result<(), String> {
-        let device = self.device;
-        let queue = self.queue;
-        let anchor_buffer = self.anchor_buffer;
-        let index = self.next_slot;
-        self.next_slot = (index + 1) % self.slots.len();
-        let slot = &mut self.slots[index];
-        let fns = &self.fns;
+        let wait_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_semaphores.len()];
+        let wait_values = vec![0u64; wait_semaphores.len()];
+        let signal_values = [value];
+        let signals = [timeline];
+        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo {
+            wait_semaphore_value_count: wait_values.len() as _,
+            p_wait_semaphore_values: wait_values.as_ptr(),
+            signal_semaphore_value_count: 1,
+            p_signal_semaphore_values: signal_values.as_ptr(),
+            ..Default::default()
+        };
+        let submit = vk::SubmitInfo {
+            p_next: &mut timeline_info as *mut _ as _,
+            wait_semaphore_count: wait_semaphores.len() as _,
+            p_wait_semaphores: wait_semaphores.as_ptr(),
+            p_wait_dst_stage_mask: wait_stages.as_ptr(),
+            command_buffer_count: 0,
+            p_command_buffers: ptr::null(),
+            signal_semaphore_count: 1,
+            p_signal_semaphores: signals.as_ptr(),
+            ..Default::default()
+        };
 
-        unsafe {
-            if slot.used {
-                let result = (fns.wait_for_fences)(device, 1, &slot.fence, vk::TRUE, u64::MAX);
-                if result != VkResult::SUCCESS {
-                    return Err(format!("vkWaitForFences(relay slot) failed: {result:?}"));
-                }
-            }
-            let result = (fns.reset_fences)(device, 1, &slot.fence);
-            if result != VkResult::SUCCESS {
-                return Err(format!("vkResetFences(relay) failed: {result:?}"));
-            }
-            let result = (fns.reset_command_buffer)(
-                slot.command_buffer,
-                vk::CommandBufferResetFlags::empty(),
-            );
-            if result != VkResult::SUCCESS {
-                return Err(format!("vkResetCommandBuffer failed: {result:?}"));
-            }
-
-            let begin = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            let result = (fns.begin_command_buffer)(slot.command_buffer, &begin);
-            if result != VkResult::SUCCESS {
-                return Err(format!("vkBeginCommandBuffer failed: {result:?}"));
-            }
-            (fns.cmd_fill_buffer)(slot.command_buffer, anchor_buffer, 0, 4, 0);
-            let result = (fns.end_command_buffer)(slot.command_buffer);
-            if result != VkResult::SUCCESS {
-                return Err(format!("vkEndCommandBuffer failed: {result:?}"));
-            }
-
-            let wait_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_semaphores.len()];
-            let wait_values = vec![0u64; wait_semaphores.len()];
-            let signal_values = [value];
-            let signals = [timeline];
-            let command_buffers = [slot.command_buffer];
-            let mut timeline_info = vk::TimelineSemaphoreSubmitInfo {
-                wait_semaphore_value_count: wait_values.len() as _,
-                p_wait_semaphore_values: wait_values.as_ptr(),
-                signal_semaphore_value_count: 1,
-                p_signal_semaphore_values: signal_values.as_ptr(),
-                ..Default::default()
-            };
-            let submit = vk::SubmitInfo {
-                p_next: &mut timeline_info as *mut _ as _,
-                wait_semaphore_count: wait_semaphores.len() as _,
-                p_wait_semaphores: wait_semaphores.as_ptr(),
-                p_wait_dst_stage_mask: wait_stages.as_ptr(),
-                command_buffer_count: 1,
-                p_command_buffers: command_buffers.as_ptr(),
-                signal_semaphore_count: 1,
-                p_signal_semaphores: signals.as_ptr(),
-                ..Default::default()
-            };
-
-            let result = (fns.queue_submit)(queue, 1, &submit, slot.fence);
-            if result != VkResult::SUCCESS {
-                return Err(format!("vkQueueSubmit(relay) failed: {result:?}"));
-            }
-            slot.used = true;
+        let result = unsafe { (self.fns.queue_submit)(self.queue, 1, &submit, vk::Fence::null()) };
+        if result != VkResult::SUCCESS {
+            return Err(format!("vkQueueSubmit(relay) failed: {result:?}"));
         }
+        self.last_timeline = Some((timeline, value));
         Ok(())
     }
 
@@ -458,14 +266,23 @@ impl Relay {
     }
 
     unsafe fn wait_idle(&mut self) {
-        for slot in &mut self.slots {
-            if slot.used {
-                unsafe {
-                    _ = (self.fns.wait_for_fences)(self.device, 1, &slot.fence, vk::TRUE, u64::MAX);
-                }
-                slot.used = false;
-            }
+        let Some((timeline, value)) = self.last_timeline else {
+            return;
+        };
+        let semaphores = [timeline];
+        let values = [value];
+        let wait_info = vk::SemaphoreWaitInfo {
+            semaphore_count: 1,
+            p_semaphores: semaphores.as_ptr(),
+            p_values: values.as_ptr(),
+            ..Default::default()
+        };
+        let result = unsafe { (self.fns.wait_semaphores)(self.device, &wait_info, u64::MAX) };
+        if result != VkResult::SUCCESS {
+            warn!("vkWaitSemaphores(relay idle) failed: {result:?}");
+            return;
         }
+        self.last_timeline = None;
     }
 }
 
