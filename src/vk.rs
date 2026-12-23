@@ -21,7 +21,8 @@ use ash::vk::{
 };
 use crossbeam_utils::CachePadded;
 use log::{debug, error, info, warn};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::mem::{size_of, transmute_copy};
@@ -38,13 +39,17 @@ static DESTROY_SEMAPHORE: OnceLock<vk::PFN_vkDestroySemaphore> = OnceLock::new()
 static QUEUE_SUBMIT: OnceLock<vk::PFN_vkQueueSubmit> = OnceLock::new();
 static QUEUE_SUBMIT2: OnceLock<vk::PFN_vkQueueSubmit2> = OnceLock::new();
 
-static QUEUE_LOCKS: LazyLock<Mutex<HashMap<u64, &'static Mutex<()>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static QUEUE_LOCKS: LazyLock<RwLock<FxHashMap<u64, &'static Mutex<()>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::with_hasher(rustc_hash::FxBuildHasher)));
 
 fn queue_lock(queue: Queue) -> &'static Mutex<()> {
-    let mut locks = QUEUE_LOCKS.lock();
-    locks
-        .entry(queue.as_raw())
+    let raw = queue.as_raw();
+    if let Some(lock) = QUEUE_LOCKS.read().get(&raw).copied() {
+        return lock;
+    }
+    let mut locks = QUEUE_LOCKS.write();
+    *locks
+        .entry(raw)
         .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
 }
 
@@ -465,7 +470,7 @@ impl Relay {
 }
 
 fn relay_records() -> Result<(DeviceRecord, QueueRecord), String> {
-    let state = STATE.lock();
+    let state = STATE.read();
     let queue_record = state
         .queues
         .values()
@@ -661,7 +666,7 @@ unsafe extern "system" fn zink_create(
             physical_device,
             instance: INSTANCE.get().copied().unwrap_or(Instance::null()),
         };
-        STATE.lock().devices.insert(device.as_raw(), record);
+        STATE.write().devices.insert(device.as_raw(), record);
     } else {
         warn!("vkCreateDevice failed: {result:?}");
     }
@@ -699,7 +704,7 @@ unsafe extern "system" fn zink_get_queue(
         device.as_raw(),
         queue.as_raw()
     );
-    STATE.lock().queues.insert(
+    STATE.write().queues.insert(
         queue.as_raw(),
         QueueRecord {
             device,
@@ -729,7 +734,7 @@ unsafe extern "system" fn create_surface(
         return VkResult::ERROR_INITIALIZATION_FAILED;
     }
     let record = {
-        let mut state = STATE.lock();
+        let mut state = STATE.write();
         let id = state.next_handle();
         state.surfaces.insert(
             id,
@@ -760,7 +765,7 @@ unsafe extern "system" fn destroy_surface(
         return;
     }
     let id = surface.as_raw();
-    let mut state = STATE.lock();
+    let mut state = STATE.write();
     if state.swapchains.values().any(|chain| chain.surface == id) {
         warn!("vkDestroySurfaceKHR surface={id:#x}: still used by a swapchain");
         return;
@@ -781,7 +786,7 @@ unsafe extern "system" fn surface_support(
     if p_supported.is_null() {
         return VkResult::ERROR_INITIALIZATION_FAILED;
     }
-    let mut state = STATE.lock();
+    let mut state = STATE.write();
     let Some(record) = state.surfaces.get_mut(&surface.as_raw()) else {
         return VkResult::ERROR_SURFACE_LOST_KHR;
     };
@@ -809,7 +814,7 @@ unsafe extern "system" fn surface_capabilities(
         return VkResult::ERROR_INITIALIZATION_FAILED;
     }
     let hwnd = {
-        let state = STATE.lock();
+        let state = STATE.read();
         match state.surfaces.get(&surface.as_raw()) {
             Some(record) => record.hwnd,
             None => return VkResult::ERROR_SURFACE_LOST_KHR,
@@ -989,7 +994,7 @@ unsafe extern "system" fn create_swapchain(
     let old_handle = info.old_swapchain.as_raw();
     if old_handle != 0 {
         let should_retire = {
-            let state = STATE.lock();
+            let state = STATE.read();
             match state.swapchains.get(&old_handle) {
                 Some(old) if old.device == device && old.surface == info.surface.as_raw() => true,
                 Some(_) => {
@@ -1012,7 +1017,7 @@ unsafe extern "system" fn create_swapchain(
                 relay_wait_idle();
             }
             dxgi::destroy_swapchain(old_handle);
-            let mut state = STATE.lock();
+            let mut state = STATE.write();
             if state.swapchains.remove(&old_handle).is_some() {
                 state.retired_swapchains.insert(old_handle);
                 info!("vkCreateSwapchainKHR retiring old swapchain={old_handle:#x}");
@@ -1021,7 +1026,7 @@ unsafe extern "system" fn create_swapchain(
     }
 
     let hwnd = {
-        let state = STATE.lock();
+        let state = STATE.read();
         let Some(surface) = state.surfaces.get(&info.surface.as_raw()) else {
             return VkResult::ERROR_SURFACE_LOST_KHR;
         };
@@ -1031,7 +1036,7 @@ unsafe extern "system" fn create_swapchain(
         return VkResult::ERROR_SURFACE_LOST_KHR;
     }
 
-    let handle = STATE.lock().next_handle();
+    let handle = STATE.write().next_handle();
     let images = match dxgi::create_swapchain(
         handle,
         device,
@@ -1050,13 +1055,12 @@ unsafe extern "system" fn create_swapchain(
         }
     };
 
-    STATE.lock().swapchains.insert(
+    STATE.write().swapchains.insert(
         handle,
         SwapchainRecord {
             device,
             surface: info.surface.as_raw(),
             images: images.clone(),
-            acquired: None,
         },
     );
     unsafe {
@@ -1079,7 +1083,7 @@ unsafe extern "system" fn destroy_swapchain(
     }
     let id = swapchain.as_raw();
     let (active, retired) = {
-        let mut state = STATE.lock();
+        let mut state = STATE.write();
         (
             state.swapchains.remove(&id).is_some(),
             state.retired_swapchains.remove(&id),
@@ -1109,7 +1113,7 @@ unsafe extern "system" fn get_swapchain_images(
         return VkResult::ERROR_INITIALIZATION_FAILED;
     }
     let images = {
-        let state = STATE.lock();
+        let state = STATE.read();
         match state.swapchains.get(&swapchain.as_raw()) {
             Some(chain) => chain.images.clone(),
             None => return VkResult::ERROR_INITIALIZATION_FAILED,
@@ -1141,7 +1145,7 @@ unsafe extern "system" fn get_swapchain_images(
 }
 
 unsafe extern "system" fn acquire_next_image(
-    device: Device,
+    _device: Device,
     swapchain: SwapchainKHR,
     timeout: u64,
     semaphore: ash::vk::Semaphore,
@@ -1153,16 +1157,23 @@ unsafe extern "system" fn acquire_next_image(
     }
 
     let handle = swapchain.as_raw();
-    {
-        let state = STATE.lock();
-        if state.retired_swapchains.contains(&handle) {
-            return VkResult::ERROR_OUT_OF_DATE_KHR;
+    let backend = match dxgi::backend_for(handle) {
+        Some(backend) => backend,
+        None => {
+            return if STATE.read().retired_swapchains.contains(&handle) {
+                VkResult::ERROR_OUT_OF_DATE_KHR
+            } else {
+                VkResult::ERROR_INITIALIZATION_FAILED
+            };
         }
-        if !state.swapchains.contains_key(&handle) {
-            return VkResult::ERROR_INITIALIZATION_FAILED;
-        }
+    };
+
+    if backend.acquired.load(Ordering::Acquire) != u32::MAX {
+        warn!("vkAcquireNextImageKHR swapchain={handle:#x}: another image is still acquired");
+        return VkResult::ERROR_OUT_OF_DATE_KHR;
     }
-    let image_index = match dxgi::wait_for_available(handle, timeout) {
+
+    let image_index = match dxgi::wait_for_available(&backend, timeout) {
         Ok(index) => index,
         Err(result) => {
             info!(
@@ -1171,20 +1182,6 @@ unsafe extern "system" fn acquire_next_image(
             return result;
         }
     };
-
-    {
-        let state = STATE.lock();
-        let Some(chain) = state.swapchains.get(&handle) else {
-            return VkResult::ERROR_INITIALIZATION_FAILED;
-        };
-        if chain.device != device {
-            return VkResult::ERROR_INITIALIZATION_FAILED;
-        }
-        if chain.acquired.is_some() {
-            warn!("vkAcquireNextImageKHR swapchain={handle:#x}: another image is still acquired");
-            return VkResult::ERROR_OUT_OF_DATE_KHR;
-        }
-    }
 
     let signal = (semaphore != vk::Semaphore::null()).then_some(semaphore);
     let app_fence = (fence != vk::Fence::null()).then_some(fence);
@@ -1201,13 +1198,7 @@ unsafe extern "system" fn acquire_next_image(
         return VkResult::ERROR_INITIALIZATION_FAILED;
     }
 
-    {
-        let mut state = STATE.lock();
-        let Some(chain) = state.swapchains.get_mut(&handle) else {
-            return VkResult::ERROR_INITIALIZATION_FAILED;
-        };
-        chain.acquired = Some(image_index);
-    }
+    backend.acquired.store(image_index, Ordering::Release);
     unsafe {
         *p_image_index = image_index;
     }
@@ -1237,21 +1228,24 @@ unsafe extern "system" fn queue_present(
 
     let swapchain = unsafe { *info.p_swapchains }.as_raw();
     let image_index = unsafe { *info.p_image_indices };
-    {
-        let state = STATE.lock();
-        let Some(chain) = state.swapchains.get(&swapchain) else {
-            if state.retired_swapchains.contains(&swapchain) {
-                return VkResult::ERROR_OUT_OF_DATE_KHR;
-            }
-            return VkResult::ERROR_INITIALIZATION_FAILED;
-        };
-        if chain.acquired != Some(image_index) {
-            warn!(
-                "vkQueuePresentKHR swapchain={swapchain:#x} image={image_index}: not the acquired image ({:?})",
-                chain.acquired
-            );
-            return VkResult::ERROR_INITIALIZATION_FAILED;
+    let backend = match dxgi::backend_for(swapchain) {
+        Some(backend) => backend,
+        None => {
+            return if STATE.read().retired_swapchains.contains(&swapchain) {
+                VkResult::ERROR_OUT_OF_DATE_KHR
+            } else {
+                VkResult::ERROR_INITIALIZATION_FAILED
+            };
         }
+    };
+
+    let acquired = backend.acquired.load(Ordering::Acquire);
+    if acquired != image_index {
+        warn!(
+            "vkQueuePresentKHR swapchain={swapchain:#x} image={image_index}: \
+             not the acquired image ({acquired})"
+        );
+        return VkResult::ERROR_INITIALIZATION_FAILED;
     }
 
     let wait_semaphores: &[vk::Semaphore] = if info.wait_semaphore_count == 0 {
@@ -1265,41 +1259,32 @@ unsafe extern "system" fn queue_present(
         }
     };
 
-    let (ready_semaphore, ready_value) = match dxgi::next_ready_signal(swapchain) {
-        Ok(signal) => signal,
-        Err(error) => {
-            error!("vkQueuePresentKHR: {error}");
-            return VkResult::ERROR_INITIALIZATION_FAILED;
-        }
-    };
-    // Submit the Vulkan wait/anchor/timeline signal asynchronously. The D3D12
-    // queue waits for that timeline before Present is queued.
+    let (ready_semaphore, ready_value) = dxgi::next_ready_signal(&backend);
+
     let relay_started = metrics::start();
     let relay_result =
         unsafe { relay_present_timeline(wait_semaphores, ready_semaphore, ready_value) };
     metrics::add_present_relay(relay_started);
     if let Err(error) = relay_result {
         error!("vkQueuePresentKHR relay failed: {error}");
+        if !info.p_results.is_null() {
+            unsafe { *info.p_results = VkResult::ERROR_INITIALIZATION_FAILED };
+        }
         return VkResult::ERROR_INITIALIZATION_FAILED;
     }
-    if let Err(error) = dxgi::present(swapchain, image_index, ready_value) {
+
+    if let Err(error) = dxgi::present(&backend, image_index, ready_value) {
         error!("vkQueuePresentKHR: {error}");
         if !info.p_results.is_null() {
-            unsafe {
-                *info.p_results = VkResult::ERROR_INITIALIZATION_FAILED;
-            }
+            unsafe { *info.p_results = VkResult::ERROR_INITIALIZATION_FAILED };
         }
         return VkResult::ERROR_INITIALIZATION_FAILED;
     }
 
-    if let Some(chain) = STATE.lock().swapchains.get_mut(&swapchain) {
-        chain.acquired = None
-    }
+    backend.acquired.store(u32::MAX, Ordering::Release);
 
     if !info.p_results.is_null() {
-        unsafe {
-            *info.p_results = VkResult::SUCCESS;
-        }
+        unsafe { *info.p_results = VkResult::SUCCESS };
     }
     metrics::on_present();
     VkResult::SUCCESS

@@ -103,9 +103,9 @@ use ash::vk::{
 use core::ffi::c_void;
 use flexi_logger::{DeferredNow, LevelFilter, Logger, LoggerHandle, Record, WriteMode};
 use log::{error, info, warn};
-use parking_lot::Mutex;
+use parking_lot::RwLock;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::mem::transmute;
 use std::path::PathBuf;
@@ -438,7 +438,6 @@ pub(crate) struct SwapchainRecord {
     pub(crate) device: Device,
     pub(crate) surface: u64,
     pub(crate) images: Vec<Image>,
-    pub(crate) acquired: Option<u32>,
 }
 
 unsafe impl Send for SwapchainRecord {}
@@ -447,11 +446,11 @@ unsafe impl Sync for SwapchainRecord {}
 #[derive(Default)]
 pub(crate) struct WsiState {
     next_handle: u64,
-    pub(crate) surfaces: HashMap<u64, SurfaceRecord>,
-    pub(crate) swapchains: HashMap<u64, SwapchainRecord>,
-    pub(crate) retired_swapchains: HashSet<u64>,
-    pub(crate) devices: HashMap<u64, DeviceRecord>,
-    pub(crate) queues: HashMap<u64, QueueRecord>,
+    pub(crate) surfaces: FxHashMap<u64, SurfaceRecord>,
+    pub(crate) swapchains: FxHashMap<u64, SwapchainRecord>,
+    pub(crate) retired_swapchains: FxHashSet<u64>,
+    pub(crate) devices: FxHashMap<u64, DeviceRecord>,
+    pub(crate) queues: FxHashMap<u64, QueueRecord>,
 }
 
 impl WsiState {
@@ -465,7 +464,7 @@ impl WsiState {
     }
 }
 
-pub(crate) static STATE: LazyLock<Mutex<WsiState>> = LazyLock::new(Mutex::default);
+pub(crate) static STATE: LazyLock<RwLock<WsiState>> = LazyLock::new(RwLock::default);
 pub(crate) static INSTANCE: OnceLock<Instance> = OnceLock::new();
 
 // dxgi.rs 通过这些真实入口解析 Vulkan 图像导入所需的函数。

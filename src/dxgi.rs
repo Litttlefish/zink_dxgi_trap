@@ -3,6 +3,7 @@
 
 use super::{DeviceRecord, STATE};
 use crate::{WINDOW_PROBE, metrics};
+use ash::prelude::VkResult;
 use ash::vk::{
     self, Extent2D, ExternalMemoryHandleTypeFlags, ExternalMemoryImageCreateInfo, Handle,
     ImportMemoryWin32HandleInfoKHR, MemoryDedicatedAllocateInfo, PFN_vkAllocateMemory,
@@ -10,13 +11,15 @@ use ash::vk::{
     PFN_vkGetImageMemoryRequirements, PFN_vkGetMemoryWin32HandlePropertiesKHR,
     PFN_vkGetPhysicalDeviceMemoryProperties,
 };
+use crossbeam_utils::CachePadded;
 use log::*;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::mem::{DropGuard, size_of, transmute_copy};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use windows::Win32::Foundation::{
     CloseHandle, GENERIC_ALL, HANDLE, HWND, LPARAM, LRESULT, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -140,9 +143,27 @@ fn prober(hwnd: HWND, width: u32, height: u32) -> WinResult<DXGI_SWAP_CHAIN_DESC
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
             .inspect_err(|e| error!("probe CreateDXGIFactory2 failed: {e}"))?;
-        let adapter: IDXGIAdapter1 = factory
-            .EnumAdapters1(0)
-            .inspect_err(|e| error!("probe EnumAdapters1 failed: {e}"))?;
+        let record = {
+            let state = STATE.read();
+            state.devices.values().next().copied()
+        };
+        let adapter = if let Some(record) = record {
+            match physical_device_luid(record.instance, record.physical_device) {
+                Ok(luid) => factory
+                    .EnumAdapterByLuid(luid)
+                    .inspect_err(|e| error!("probe EnumAdapterByLuid failed: {e}"))?,
+                Err(e) => {
+                    error!("probe physical_device_luid failed: {e}");
+                    factory
+                        .EnumAdapters1(0)
+                        .inspect_err(|e| error!("probe EnumAdapters1 failed: {e}"))?
+                }
+            }
+        } else {
+            factory
+                .EnumAdapters1(0)
+                .inspect_err(|e| error!("probe EnumAdapters1 failed: {e}"))?
+        };
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)
             .inspect_err(|e| error!("probe D3D12CreateDevice failed: {e}"))?;
@@ -202,15 +223,15 @@ pub(crate) fn probe_swapchain() -> SwapchainProbe {
     })
 }
 
-static CONTEXTS: OnceLock<Mutex<HashMap<u64, Arc<DxgiContext>>>> = OnceLock::new();
-static SWAPCHAINS: OnceLock<Mutex<HashMap<u64, Arc<BackendSwapchain>>>> = OnceLock::new();
+static CONTEXTS: OnceLock<RwLock<FxHashMap<u64, Arc<DxgiContext>>>> = OnceLock::new();
+static SWAPCHAINS: OnceLock<RwLock<FxHashMap<u64, Arc<BackendSwapchain>>>> = OnceLock::new();
 
-fn contexts() -> &'static Mutex<HashMap<u64, Arc<DxgiContext>>> {
-    CONTEXTS.get_or_init(|| Mutex::new(HashMap::new()))
+fn contexts() -> &'static RwLock<FxHashMap<u64, Arc<DxgiContext>>> {
+    CONTEXTS.get_or_init(|| RwLock::new(HashMap::with_hasher(FxBuildHasher)))
 }
 
-fn swapchains() -> &'static Mutex<HashMap<u64, Arc<BackendSwapchain>>> {
-    SWAPCHAINS.get_or_init(|| Mutex::new(HashMap::new()))
+fn swapchains() -> &'static RwLock<FxHashMap<u64, Arc<BackendSwapchain>>> {
+    SWAPCHAINS.get_or_init(|| RwLock::new(HashMap::with_hasher(FxBuildHasher)))
 }
 
 #[derive(Clone, Copy)]
@@ -283,7 +304,11 @@ pub(super) struct BackendSwapchain {
     ready_fence_handle: isize,
     ready_semaphore: vk::Semaphore,
     destroy_semaphore: vk::PFN_vkDestroySemaphore,
-    next_ready_value: AtomicU64,
+    next_ready_value: CachePadded<AtomicU64>,
+    pub(super) acquired: CachePadded<AtomicU32>,
+}
+pub(super) fn backend_for(handle: u64) -> Option<Arc<BackendSwapchain>> {
+    swapchains().read().get(&handle).cloned()
 }
 
 impl Drop for BackendSwapchain {
@@ -304,13 +329,7 @@ impl Drop for BackendSwapchain {
     }
 }
 
-pub(super) fn wait_for_available(handle: u64, timeout_ns: u64) -> Result<u32, vk::Result> {
-    let backend = swapchains()
-        .lock()
-        .get(&handle)
-        .cloned()
-        .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
-
+pub(super) fn wait_for_available(backend: &BackendSwapchain, timeout_ns: u64) -> VkResult<u32> {
     let timeout_ms = if timeout_ns == u64::MAX {
         INFINITE
     } else {
@@ -347,24 +366,19 @@ fn warn_dxgi_wait_error(code: u32) {
     log::warn!("WaitForSingleObject(swapchain waitable) failed: {code}");
 }
 
-pub(super) fn next_ready_signal(handle: u64) -> Result<(vk::Semaphore, u64), String> {
-    let backend = swapchains()
-        .lock()
-        .get(&handle)
-        .cloned()
-        .ok_or_else(|| format!("swapchain {handle:#x} is missing in the DXGI table"))?;
-    Ok((
+#[inline]
+pub(super) fn next_ready_signal(backend: &BackendSwapchain) -> (vk::Semaphore, u64) {
+    (
         backend.ready_semaphore,
         backend.next_ready_value.fetch_add(1, Ordering::Relaxed) + 1,
-    ))
+    )
 }
 
-pub(super) fn present(handle: u64, image_index: u32, ready_value: u64) -> Result<(), String> {
-    let backend = swapchains()
-        .lock()
-        .get(&handle)
-        .cloned()
-        .ok_or_else(|| format!("swapchain {handle:#x} is missing in the DXGI table"))?;
+pub(super) fn present(
+    backend: &BackendSwapchain,
+    image_index: u32,
+    ready_value: u64,
+) -> Result<(), String> {
     let current = unsafe { backend.swapchain.GetCurrentBackBufferIndex() };
     if current != image_index {
         return Err(format!(
@@ -482,12 +496,12 @@ fn create_context(record: DeviceRecord) -> Result<Arc<DxgiContext>, String> {
 }
 
 fn context_for(device: vk::Device) -> Result<Arc<DxgiContext>, String> {
-    if let Some(context) = contexts().lock().get(&device.as_raw()) {
+    if let Some(context) = contexts().read().get(&device.as_raw()) {
         return Ok(Arc::clone(context));
     }
 
     let record = {
-        let state = STATE.lock();
+        let state = STATE.read();
         state
             .devices
             .get(&device.as_raw())
@@ -495,7 +509,7 @@ fn context_for(device: vk::Device) -> Result<Arc<DxgiContext>, String> {
             .ok_or_else(|| format!("VkDevice {:#x} is not in the device table", device.as_raw()))?
     };
     let context = create_context(record)?;
-    let mut map = contexts().lock();
+    let mut map = contexts().write();
     Ok(Arc::clone(
         map.entry(device.as_raw())
             .or_insert_with(|| Arc::clone(&context)),
@@ -795,7 +809,7 @@ pub(super) fn create_swapchain(
     };
 
     let record = {
-        let state = STATE.lock();
+        let state = STATE.read();
         state
             .devices
             .get(&device.as_raw())
@@ -874,12 +888,13 @@ pub(super) fn create_swapchain(
         ready_fence_handle: ready_fence_handle.0 as isize,
         ready_semaphore,
         destroy_semaphore,
-        next_ready_value: AtomicU64::new(0),
+        next_ready_value: AtomicU64::default().into(),
+        acquired: CachePadded::new(u32::MAX.into()),
     });
-    swapchains().lock().insert(handle, backend);
+    swapchains().write().insert(handle, backend);
     Ok(image_handles)
 }
 
 pub(super) fn destroy_swapchain(handle: u64) {
-    let _ = swapchains().lock().remove(&handle);
+    let _ = swapchains().write().remove(&handle);
 }

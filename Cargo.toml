@@ -27,6 +27,7 @@ log = "0.4.*"
 flexi_logger = { version = "0.32.*", features = ["async"] }
 parking_lot = "0.13.0"
 crossbeam-utils = "0.8.*"
+rustc-hash = "2.1.*"
 
 [lib]
 crate-type = ["cdylib"]
