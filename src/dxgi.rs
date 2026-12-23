@@ -1,0 +1,804 @@
+//! DXGI backend: flip-model swapchain, imported backbuffers, waitable acquire
+//! and asynchronous present through a shared D3D12 fence.
+
+use super::{DeviceRecord, STATE};
+use crate::metrics;
+use ash::vk::{
+    self, ExternalMemoryHandleTypeFlags, ExternalMemoryImageCreateInfo, Handle,
+    ImportMemoryWin32HandleInfoKHR, MemoryDedicatedAllocateInfo, PFN_vkAllocateMemory,
+    PFN_vkBindImageMemory, PFN_vkCreateImage, PFN_vkDestroyImage, PFN_vkFreeMemory,
+    PFN_vkGetImageMemoryRequirements, PFN_vkGetMemoryWin32HandlePropertiesKHR,
+    PFN_vkGetPhysicalDeviceMemoryProperties,
+};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::ffi::CStr;
+use std::mem::{size_of, transmute_copy};
+use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use windows::Win32::Foundation::{
+    CloseHandle, GENERIC_ALL, HANDLE, HWND, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
+    D3D12_FENCE_FLAG_SHARED, D3D12CreateDevice, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
+    ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+    DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIFactory4,
+    IDXGIFactory5, IDXGISwapChain1, IDXGISwapChain3,
+};
+use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+use windows::core::PCWSTR;
+use windows_core::Interface;
+
+struct DxgiContext {
+    factory: IDXGIFactory4,
+    device: ID3D12Device,
+    queue: ID3D12CommandQueue,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SwapchainProbe {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: vk::Format,
+}
+
+fn dxgi_format_for_vk(format: vk::Format) -> Option<DXGI_FORMAT> {
+    match format {
+        vk::Format::B8G8R8A8_UNORM => Some(DXGI_FORMAT_B8G8R8A8_UNORM),
+        vk::Format::A2B10G10R10_UNORM_PACK32 => Some(DXGI_FORMAT_R10G10B10A2_UNORM),
+        vk::Format::R16G16B16A16_SFLOAT => Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
+        _ => None,
+    }
+}
+
+fn vk_format_for_dxgi(format: DXGI_FORMAT) -> Option<vk::Format> {
+    match format {
+        DXGI_FORMAT_B8G8R8A8_UNORM => Some(vk::Format::B8G8R8A8_UNORM),
+        DXGI_FORMAT_R10G10B10A2_UNORM => Some(vk::Format::A2B10G10R10_UNORM_PACK32),
+        DXGI_FORMAT_R16G16B16A16_FLOAT => Some(vk::Format::R16G16B16A16_SFLOAT),
+        _ => None,
+    }
+}
+
+/// Create a short-lived swapchain on the real HWND so Special K can apply its
+/// overrides before the layer asks Zink to commit to a WGL pixel format.
+pub(crate) fn probe_swapchain(
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+) -> Result<SwapchainProbe, String> {
+    let width = width.max(1);
+    let height = height.max(1);
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
+            .map_err(|error| format!("probe CreateDXGIFactory2 failed: {error}"))?;
+        let adapter: IDXGIAdapter1 = factory
+            .EnumAdapters1(0)
+            .map_err(|error| format!("probe EnumAdapters1 failed: {error}"))?;
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)
+            .map_err(|error| format!("probe D3D12CreateDevice failed: {error}"))?;
+        let device =
+            device.ok_or_else(|| "probe D3D12CreateDevice returned no device".to_owned())?;
+        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: 0,
+            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+            NodeMask: 0,
+        };
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&queue_desc)
+            .map_err(|error| format!("probe CreateCommandQueue failed: {error}"))?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: width,
+            Height: height,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: crate::configured_min_image_count(),
+            Scaling: DXGI_SCALING_NONE,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+                | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
+                .0 as u32,
+        };
+        let swapchain: IDXGISwapChain1 = factory
+            .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
+            .map_err(|error| format!("probe CreateSwapChainForHwnd failed: {error}"))?;
+        let actual = swapchain
+            .GetDesc1()
+            .map_err(|error| format!("probe GetDesc1 failed: {error}"))?;
+        let format = vk_format_for_dxgi(actual.Format)
+            .ok_or_else(|| format!("probe returned unsupported DXGI format {:?}", actual.Format))?;
+        Ok(SwapchainProbe {
+            width: actual.Width,
+            height: actual.Height,
+            format,
+        })
+    }
+}
+
+static CONTEXTS: OnceLock<Mutex<HashMap<u64, Arc<DxgiContext>>>> = OnceLock::new();
+static SWAPCHAINS: OnceLock<Mutex<HashMap<u64, Arc<BackendSwapchain>>>> = OnceLock::new();
+
+fn contexts() -> &'static Mutex<HashMap<u64, Arc<DxgiContext>>> {
+    CONTEXTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn swapchains() -> &'static Mutex<HashMap<u64, Arc<BackendSwapchain>>> {
+    SWAPCHAINS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Clone, Copy)]
+struct VkImageFns {
+    destroy_image: PFN_vkDestroyImage,
+    free_memory: PFN_vkFreeMemory,
+}
+
+struct SharedHandleGuard(Option<HANDLE>);
+
+impl SharedHandleGuard {
+    fn new(handle: HANDLE) -> Self {
+        Self(Some(handle))
+    }
+
+    fn take(&mut self) -> HANDLE {
+        self.0
+            .take()
+            .expect("shared handle guard was already consumed")
+    }
+}
+
+impl Drop for SharedHandleGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+struct ImportedImage {
+    device: vk::Device,
+    fns: VkImageFns,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    shared_handle: HANDLE,
+    _resource: ID3D12Resource,
+}
+
+unsafe impl Send for ImportedImage {}
+unsafe impl Sync for ImportedImage {}
+
+impl Drop for ImportedImage {
+    fn drop(&mut self) {
+        unsafe {
+            if self.image != vk::Image::null() {
+                (self.fns.destroy_image)(self.device, self.image, ptr::null());
+            }
+            if self.memory != vk::DeviceMemory::null() {
+                (self.fns.free_memory)(self.device, self.memory, ptr::null());
+            }
+            if self.shared_handle != HANDLE::default() {
+                let _ = CloseHandle(self.shared_handle);
+            }
+        }
+    }
+}
+
+pub(super) struct BackendSwapchain {
+    swapchain: IDXGISwapChain3,
+    images: Vec<ImportedImage>,
+    d3d_queue: ID3D12CommandQueue,
+    waitable: isize,
+    sync_interval: u32,
+    present_flags: DXGI_PRESENT,
+    vk_device: vk::Device,
+    ready_fence: ID3D12Fence,
+    ready_fence_handle: isize,
+    ready_semaphore: vk::Semaphore,
+    destroy_semaphore: vk::PFN_vkDestroySemaphore,
+    next_ready_value: AtomicU64,
+}
+
+impl Drop for BackendSwapchain {
+    fn drop(&mut self) {
+        if self.waitable != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.waitable as *mut core::ffi::c_void));
+            }
+        }
+        unsafe {
+            if self.ready_semaphore != vk::Semaphore::null() {
+                (self.destroy_semaphore)(self.vk_device, self.ready_semaphore, ptr::null());
+            }
+            if self.ready_fence_handle != 0 {
+                let _ = CloseHandle(HANDLE(self.ready_fence_handle as *mut core::ffi::c_void));
+            }
+        }
+    }
+}
+
+pub(super) fn wait_for_available(handle: u64, timeout_ns: u64) -> Result<u32, vk::Result> {
+    let backend = swapchains()
+        .lock()
+        .get(&handle)
+        .cloned()
+        .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+
+    let timeout_ms = if timeout_ns == u64::MAX {
+        INFINITE
+    } else {
+        ((timeout_ns.saturating_add(999_999)) / 1_000_000).min((INFINITE - 1) as u64) as u32
+    };
+    let wait_started = metrics::start();
+    let wait_result = unsafe {
+        WaitForSingleObject(
+            HANDLE(backend.waitable as *mut core::ffi::c_void),
+            timeout_ms,
+        )
+    };
+    metrics::add_acquire_wait(wait_started);
+    if wait_result == WAIT_TIMEOUT {
+        return Err(if timeout_ns == 0 {
+            vk::Result::NOT_READY
+        } else {
+            vk::Result::TIMEOUT
+        });
+    }
+    if wait_result != WAIT_OBJECT_0 {
+        warn_dxgi_wait_error(wait_result.0);
+        return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+    }
+
+    let index = unsafe { backend.swapchain.GetCurrentBackBufferIndex() };
+    if index >= backend.images.len() as u32 {
+        return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+    }
+    Ok(index)
+}
+
+fn warn_dxgi_wait_error(code: u32) {
+    log::warn!("WaitForSingleObject(swapchain waitable) failed: {code}");
+}
+
+pub(super) fn next_ready_signal(handle: u64) -> Result<(vk::Semaphore, u64), String> {
+    let backend = swapchains()
+        .lock()
+        .get(&handle)
+        .cloned()
+        .ok_or_else(|| format!("swapchain {handle:#x} is missing in the DXGI table"))?;
+    Ok((
+        backend.ready_semaphore,
+        backend.next_ready_value.fetch_add(1, Ordering::Relaxed) + 1,
+    ))
+}
+
+pub(super) fn present(handle: u64, image_index: u32, ready_value: u64) -> Result<(), String> {
+    let backend = swapchains()
+        .lock()
+        .get(&handle)
+        .cloned()
+        .ok_or_else(|| format!("swapchain {handle:#x} is missing in the DXGI table"))?;
+    let current = unsafe { backend.swapchain.GetCurrentBackBufferIndex() };
+    if current != image_index {
+        return Err(format!(
+            "Present image {image_index} is not the current DXGI backbuffer {current}"
+        ));
+    }
+    let wait_call_started = metrics::start();
+    let wait_result = unsafe { backend.d3d_queue.Wait(&backend.ready_fence, ready_value) };
+    metrics::add_d3d12_wait(wait_call_started);
+    wait_result.map_err(|error| format!("ID3D12CommandQueue::Wait failed: {error}"))?;
+    let present_started = metrics::start();
+    let result = unsafe {
+        backend
+            .swapchain
+            .Present(backend.sync_interval, backend.present_flags)
+    };
+    metrics::add_dxgi_present(present_started);
+    result.ok().map_err(|error| {
+        format!(
+            "IDXGISwapChain3::Present failed: {error:?} (HRESULT {:#x})",
+            result.0
+        )
+    })
+}
+
+fn real_gipa() -> Option<vk::PFN_vkGetInstanceProcAddr> {
+    unsafe { super::GIPA }
+}
+
+fn real_gdpa() -> Option<vk::PFN_vkGetDeviceProcAddr> {
+    unsafe { super::GDPA }
+}
+
+unsafe fn instance_function<T: Copy>(instance: vk::Instance, name: &CStr) -> Result<T, String> {
+    let gipa = real_gipa().ok_or_else(|| "real GIPA is not available".to_owned())?;
+    let pfn = unsafe { gipa(instance, name.as_ptr()) }.ok_or_else(|| {
+        format!(
+            "Vulkan instance function {} is unavailable",
+            name.to_string_lossy()
+        )
+    })?;
+    assert_eq!(size_of::<T>(), size_of::<vk::PFN_vkVoidFunction>());
+    Ok(unsafe { transmute_copy(&pfn) })
+}
+
+unsafe fn device_function<T: Copy>(device: vk::Device, name: &CStr) -> Result<T, String> {
+    let gdpa = real_gdpa().ok_or_else(|| "real GDPA is not available".to_owned())?;
+    let pfn = unsafe { gdpa(device, name.as_ptr()) }.ok_or_else(|| {
+        format!(
+            "Vulkan device function {} is unavailable",
+            name.to_string_lossy()
+        )
+    })?;
+    assert_eq!(size_of::<T>(), size_of::<vk::PFN_vkVoidFunction>());
+    Ok(unsafe { transmute_copy(&pfn) })
+}
+
+fn physical_device_luid(
+    instance: vk::Instance,
+    physical_device: vk::PhysicalDevice,
+) -> Result<LUID, String> {
+    let get_properties: vk::PFN_vkGetPhysicalDeviceProperties2 =
+        unsafe { instance_function(instance, c"vkGetPhysicalDeviceProperties2")? };
+
+    let mut id = vk::PhysicalDeviceIDProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default();
+    properties.p_next = (&mut id as *mut vk::PhysicalDeviceIDProperties).cast();
+    unsafe {
+        get_properties(physical_device, &mut properties);
+    }
+    if id.device_luid_valid == vk::FALSE {
+        return Err("physical device did not report a valid LUID".to_owned());
+    }
+
+    let low = u32::from_le_bytes(id.device_luid[0..4].try_into().unwrap());
+    let high = i32::from_le_bytes(id.device_luid[4..8].try_into().unwrap());
+    Ok(LUID {
+        LowPart: low,
+        HighPart: high,
+    })
+}
+
+fn create_context(record: DeviceRecord) -> Result<Arc<DxgiContext>, String> {
+    let luid = physical_device_luid(record.instance, record.physical_device)?;
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
+            .map_err(|error| format!("CreateDXGIFactory2 failed: {error}"))?;
+        let adapter: IDXGIAdapter1 = factory
+            .EnumAdapterByLuid(luid)
+            .map_err(|error| format!("EnumAdapterByLuid failed: {error}"))?;
+
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)
+            .map_err(|error| format!("D3D12CreateDevice failed: {error}"))?;
+        let device = device.ok_or_else(|| "D3D12CreateDevice returned no device".to_owned())?;
+
+        let desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: 0,
+            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+            NodeMask: 0,
+        };
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&desc)
+            .map_err(|error| format!("CreateCommandQueue failed: {error}"))?;
+
+        Ok(Arc::new(DxgiContext {
+            factory,
+            device,
+            queue,
+        }))
+    }
+}
+
+fn context_for(device: vk::Device) -> Result<Arc<DxgiContext>, String> {
+    if let Some(context) = contexts().lock().get(&device.as_raw()) {
+        return Ok(Arc::clone(context));
+    }
+
+    let record = {
+        let state = STATE.lock();
+        state
+            .devices
+            .get(&device.as_raw())
+            .copied()
+            .ok_or_else(|| format!("VkDevice {:#x} is not in the device table", device.as_raw()))?
+    };
+    let context = create_context(record)?;
+    let mut map = contexts().lock();
+    Ok(Arc::clone(
+        map.entry(device.as_raw())
+            .or_insert_with(|| Arc::clone(&context)),
+    ))
+}
+
+unsafe fn create_ready_timeline(
+    context: &DxgiContext,
+    device: vk::Device,
+) -> Result<
+    (
+        ID3D12Fence,
+        HANDLE,
+        vk::Semaphore,
+        vk::PFN_vkDestroySemaphore,
+    ),
+    String,
+> {
+    let create_semaphore: vk::PFN_vkCreateSemaphore =
+        unsafe { device_function(device, c"vkCreateSemaphore")? };
+    let import_semaphore: vk::PFN_vkImportSemaphoreWin32HandleKHR =
+        unsafe { device_function(device, c"vkImportSemaphoreWin32HandleKHR")? };
+    let destroy_semaphore: vk::PFN_vkDestroySemaphore =
+        unsafe { device_function(device, c"vkDestroySemaphore")? };
+
+    let fence: ID3D12Fence = unsafe {
+        context
+            .device
+            .CreateFence(0, D3D12_FENCE_FLAG_SHARED)
+            .map_err(|error| format!("CreateFence(shared timeline) failed: {error}"))?
+    };
+    let handle = unsafe {
+        context
+            .device
+            .CreateSharedHandle(&fence, None, GENERIC_ALL.0, PCWSTR::null())
+            .map_err(|error| format!("CreateSharedHandle(fence) failed: {error}"))?
+    };
+    let mut handle_guard = SharedHandleGuard::new(handle);
+
+    let mut timeline = vk::SemaphoreTypeCreateInfo::default();
+    timeline.semaphore_type = vk::SemaphoreType::TIMELINE;
+    timeline.initial_value = 0;
+    let mut create_info = vk::SemaphoreCreateInfo::default();
+    create_info.p_next = (&mut timeline as *mut vk::SemaphoreTypeCreateInfo).cast();
+    let mut semaphore = vk::Semaphore::null();
+    let result = unsafe { create_semaphore(device, &create_info, ptr::null(), &mut semaphore) };
+    if result != vk::Result::SUCCESS {
+        return Err(format!("vkCreateSemaphore(timeline) failed: {result:?}"));
+    }
+
+    let mut import = vk::ImportSemaphoreWin32HandleInfoKHR::default();
+    import.semaphore = semaphore;
+    import.handle_type = vk::ExternalSemaphoreHandleTypeFlags::D3D12_FENCE;
+    import.handle = handle.0 as isize;
+    let result = unsafe { import_semaphore(device, &import) };
+    if result != vk::Result::SUCCESS {
+        unsafe {
+            destroy_semaphore(device, semaphore, ptr::null());
+        }
+        return Err(format!(
+            "vkImportSemaphoreWin32HandleKHR(timeline) failed: {result:?}"
+        ));
+    }
+
+    Ok((fence, handle_guard.take(), semaphore, destroy_semaphore))
+}
+
+pub(super) fn tearing_supported() -> bool {
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory5>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return false;
+        };
+        let mut supported = windows_core::BOOL(0);
+        factory
+            .CheckFeatureSupport(
+                DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                (&mut supported as *mut windows_core::BOOL).cast(),
+                size_of::<windows_core::BOOL>() as u32,
+            )
+            .is_ok()
+            && supported.as_bool()
+    }
+}
+
+fn import_backbuffer(
+    context: &DxgiContext,
+    device: vk::Device,
+    physical_device: vk::PhysicalDevice,
+    resource: ID3D12Resource,
+    format: vk::Format,
+    extent: vk::Extent2D,
+    usage: vk::ImageUsageFlags,
+    create_image: PFN_vkCreateImage,
+    get_handle_properties: PFN_vkGetMemoryWin32HandlePropertiesKHR,
+    get_image_requirements: PFN_vkGetImageMemoryRequirements,
+    get_memory_properties: PFN_vkGetPhysicalDeviceMemoryProperties,
+    allocate_memory: PFN_vkAllocateMemory,
+    bind_image_memory: PFN_vkBindImageMemory,
+    destroy_image: PFN_vkDestroyImage,
+    free_memory: PFN_vkFreeMemory,
+) -> Result<ImportedImage, String> {
+    unsafe {
+        let shared_handle = context
+            .device
+            .CreateSharedHandle(&resource, None, GENERIC_ALL.0, PCWSTR::null())
+            .map_err(|error| format!("CreateSharedHandle(backbuffer) failed: {error}"))?;
+        let mut guard = SharedHandleGuard::new(shared_handle);
+
+        let mut external = ExternalMemoryImageCreateInfo::default();
+        external.handle_types = ExternalMemoryHandleTypeFlags::D3D12_RESOURCE;
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut external);
+        let mut image = vk::Image::null();
+        let result = create_image(device, &image_info, ptr::null(), &mut image);
+        if result != vk::Result::SUCCESS {
+            return Err(format!(
+                "vkCreateImage(imported backbuffer) failed: {result:?}"
+            ));
+        }
+
+        let mut image_fns = ImportedImage {
+            device,
+            fns: VkImageFns {
+                destroy_image,
+                free_memory,
+            },
+            image,
+            memory: vk::DeviceMemory::null(),
+            shared_handle: guard.take(),
+            _resource: resource,
+        };
+
+        let mut handle_properties = vk::MemoryWin32HandlePropertiesKHR::default();
+        let result = get_handle_properties(
+            device,
+            vk::ExternalMemoryHandleTypeFlags::D3D12_RESOURCE,
+            image_fns.shared_handle.0 as isize,
+            &mut handle_properties,
+        );
+        if result != vk::Result::SUCCESS {
+            return Err(format!(
+                "vkGetMemoryWin32HandlePropertiesKHR failed: {result:?}"
+            ));
+        }
+
+        let mut requirements = vk::MemoryRequirements::default();
+        get_image_requirements(device, image, &mut requirements);
+        let mut memory_properties = vk::PhysicalDeviceMemoryProperties::default();
+        get_memory_properties(physical_device, &mut memory_properties);
+
+        let supported_types = handle_properties.memory_type_bits & requirements.memory_type_bits;
+        let memory_type_index = (0..memory_properties.memory_type_count)
+            .find(|index| {
+                (*index < 32)
+                    && ((supported_types >> index) & 1) != 0
+                    && memory_properties.memory_types[*index as usize]
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .ok_or_else(|| "no DEVICE_LOCAL memory type accepts the D3D12 resource".to_owned())?;
+
+        let mut dedicated = MemoryDedicatedAllocateInfo::default();
+        dedicated.image = image;
+        let mut import = ImportMemoryWin32HandleInfoKHR::default();
+        import.handle_type = vk::ExternalMemoryHandleTypeFlags::D3D12_RESOURCE;
+        import.handle = image_fns.shared_handle.0 as isize;
+        import.p_next = (&mut dedicated as *mut MemoryDedicatedAllocateInfo).cast();
+        let allocation = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type_index)
+            .push_next(&mut import);
+
+        let mut memory = vk::DeviceMemory::null();
+        let result = allocate_memory(device, &allocation, ptr::null(), &mut memory);
+        if result != vk::Result::SUCCESS {
+            return Err(format!(
+                "vkAllocateMemory(imported backbuffer) failed: {result:?}"
+            ));
+        }
+        image_fns.memory = memory;
+        let result = bind_image_memory(device, image, memory, 0);
+        if result != vk::Result::SUCCESS {
+            return Err(format!("vkBindImageMemory failed: {result:?}"));
+        }
+        Ok(image_fns)
+    }
+}
+
+pub(super) fn create_swapchain(
+    handle: u64,
+    device: vk::Device,
+    hwnd: HWND,
+    count: u32,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    present_mode: vk::PresentModeKHR,
+) -> Result<Vec<vk::Image>, String> {
+    let dxgi_format = dxgi_format_for_vk(format)
+        .ok_or_else(|| format!("unsupported swapchain format: {format:?}"))?;
+
+    let tearing = tearing_supported();
+    let mut flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    let (sync_interval, present_flags) = match present_mode {
+        vk::PresentModeKHR::FIFO => (1, DXGI_PRESENT(0)),
+        // Approximate Vulkan MAILBOX with an unthrottled flip-model Present
+        // that does not enable tearing.
+        vk::PresentModeKHR::MAILBOX => (0, DXGI_PRESENT(0)),
+        vk::PresentModeKHR::IMMEDIATE if tearing => {
+            flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+            (0, DXGI_PRESENT_ALLOW_TEARING)
+        }
+        other => return Err(format!("unsupported present mode: {other:?}")),
+    };
+
+    let context = context_for(device)?;
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: width,
+        Height: height,
+        Format: dxgi_format,
+        Stereo: false.into(),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: count,
+        Scaling: DXGI_SCALING_NONE,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+        Flags: flags.0 as u32,
+    };
+
+    let (swapchain, mut waitable_guard) = unsafe {
+        let swapchain1: IDXGISwapChain1 = context
+            .factory
+            .CreateSwapChainForHwnd(&context.queue, hwnd, &desc, None, None)
+            .map_err(|error| format!("CreateSwapChainForHwnd failed: {error}"))?;
+        let swapchain: IDXGISwapChain3 = swapchain1
+            .cast()
+            .map_err(|error| format!("IDXGISwapChain3 cast failed: {error}"))?;
+        let actual = swapchain
+            .GetDesc1()
+            .map_err(|error| format!("GetDesc1 failed: {error}"))?;
+        if actual.Width != width
+            || actual.Height != height
+            || actual.Format != dxgi_format
+            || actual.BufferCount != count
+        {
+            return Err(format!(
+                "swapchain was modified: requested {}x{} {:?} x{}, got {}x{} {:?} x{}",
+                width,
+                height,
+                dxgi_format,
+                count,
+                actual.Width,
+                actual.Height,
+                actual.Format,
+                actual.BufferCount
+            ));
+        }
+        swapchain
+            .SetMaximumFrameLatency(crate::configured_max_frame_latency())
+            .map_err(|error| format!("SetMaximumFrameLatency failed: {error}"))?;
+        let waitable = swapchain.GetFrameLatencyWaitableObject();
+        if waitable.0.is_null() {
+            return Err("GetFrameLatencyWaitableObject returned null".to_owned());
+        }
+        (swapchain, SharedHandleGuard::new(waitable))
+    };
+
+    let record = {
+        let state = STATE.lock();
+        state
+            .devices
+            .get(&device.as_raw())
+            .copied()
+            .ok_or_else(|| "device disappeared from the state table".to_owned())?
+    };
+
+    let (
+        create_image,
+        get_handle_properties,
+        get_image_requirements,
+        get_memory_properties,
+        allocate_memory,
+        bind_image_memory,
+        destroy_image,
+        free_memory,
+    ): (
+        PFN_vkCreateImage,
+        PFN_vkGetMemoryWin32HandlePropertiesKHR,
+        PFN_vkGetImageMemoryRequirements,
+        PFN_vkGetPhysicalDeviceMemoryProperties,
+        PFN_vkAllocateMemory,
+        PFN_vkBindImageMemory,
+        PFN_vkDestroyImage,
+        PFN_vkFreeMemory,
+    ) = unsafe {
+        (
+            device_function(device, c"vkCreateImage")?,
+            device_function(device, c"vkGetMemoryWin32HandlePropertiesKHR")?,
+            device_function(device, c"vkGetImageMemoryRequirements")?,
+            instance_function(record.instance, c"vkGetPhysicalDeviceMemoryProperties")?,
+            device_function(device, c"vkAllocateMemory")?,
+            device_function(device, c"vkBindImageMemory")?,
+            device_function(device, c"vkDestroyImage")?,
+            device_function(device, c"vkFreeMemory")?,
+        )
+    };
+
+    let extent = vk::Extent2D { width, height };
+    let mut images = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let resource: ID3D12Resource = unsafe { swapchain.GetBuffer(index) }
+            .map_err(|error| format!("GetBuffer({index}) failed: {error}"))?;
+        let image = import_backbuffer(
+            &context,
+            device,
+            record.physical_device,
+            resource,
+            format,
+            extent,
+            usage,
+            create_image,
+            get_handle_properties,
+            get_image_requirements,
+            get_memory_properties,
+            allocate_memory,
+            bind_image_memory,
+            destroy_image,
+            free_memory,
+        )?;
+        images.push(image);
+    }
+
+    let image_handles = images.iter().map(|image| image.image).collect();
+    let (ready_fence, ready_fence_handle, ready_semaphore, destroy_semaphore) =
+        unsafe { create_ready_timeline(&context, device)? };
+    let backend = Arc::new(BackendSwapchain {
+        swapchain,
+        images,
+        d3d_queue: context.queue.clone(),
+        waitable: waitable_guard.take().0 as isize,
+        sync_interval,
+        present_flags,
+        vk_device: device,
+        ready_fence,
+        ready_fence_handle: ready_fence_handle.0 as isize,
+        ready_semaphore,
+        destroy_semaphore,
+        next_ready_value: AtomicU64::new(0),
+    });
+    swapchains().lock().insert(handle, backend);
+    Ok(image_handles)
+}
+
+pub(super) fn destroy_swapchain(handle: u64) {
+    let _ = swapchains().lock().remove(&handle);
+}
