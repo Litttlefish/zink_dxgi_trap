@@ -1,7 +1,9 @@
 //! Vulkan 侧处理函数：设备与队列记录、WSI 对象、交换链图像和 acquire 边界。
 
+use crate::WINDOW_PROBE;
 use crate::dxgi;
 use crate::metrics;
+use crate::probe_hwnd_override;
 use crate::{
     DeviceRecord, INSTANCE, MAX_IMAGE_COUNT, QueueRecord, STATE, SurfaceRecord, SwapchainRecord,
 };
@@ -39,7 +41,7 @@ static QUEUE_LOCKS: LazyLock<Mutex<HashMap<u64, &'static Mutex<()>>>> =
 
 fn queue_lock(queue: Queue) -> &'static Mutex<()> {
     let mut locks = QUEUE_LOCKS.lock();
-    *locks
+    locks
         .entry(queue.as_raw())
         .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
 }
@@ -124,9 +126,7 @@ unsafe fn install<T: Copy>(
     pfn: PFN_vkVoidFunction,
     wrapper: T,
 ) -> PFN_vkVoidFunction {
-    if pfn.is_none() {
-        return None;
-    }
+    pfn?;
     assert_eq!(size_of::<T>(), size_of::<PFN_vkVoidFunction>());
     let real: T = unsafe { transmute_copy(&pfn) };
     let _ = storage.set(real);
@@ -720,7 +720,9 @@ unsafe extern "system" fn create_surface(
         warn!("vkCreateWin32SurfaceKHR: HWND is not a live window");
         return VkResult::ERROR_INITIALIZATION_FAILED;
     }
-    let _ = crate::refresh_probe_for_hwnd(hwnd);
+    if let Some(probe) = probe_hwnd_override(hwnd) {
+        _ = WINDOW_PROBE.set(probe)
+    }
     let record = {
         let mut state = STATE.lock();
         let id = state.next_handle();
@@ -821,7 +823,8 @@ unsafe extern "system" fn surface_capabilities(
     if width == 0 || height == 0 {
         return VkResult::ERROR_OUT_OF_DATE_KHR;
     }
-    let (width, height) = crate::probe_for_hwnd(hwnd)
+    let (width, height) = WINDOW_PROBE
+        .get()
         .map(|probe| (probe.width, probe.height))
         .unwrap_or((width, height));
     let extent = Extent2D { width, height };

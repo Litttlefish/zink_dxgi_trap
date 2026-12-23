@@ -67,7 +67,7 @@ pub(crate) mod metrics {
         if frames == 1 {
             *WINDOW_START.lock() = Instant::now();
         }
-        if frames % REPORT_FRAMES != 0 {
+        if !frames.is_multiple_of(REPORT_FRAMES) {
             return;
         }
         let now = Instant::now();
@@ -178,7 +178,6 @@ impl Config {
             },
         )
     }
-
     fn new_with_source(source: ConfigSource) -> Self {
         Self {
             source,
@@ -215,11 +214,9 @@ type SetPixelFormatFn = unsafe extern "system" fn(HDC, i32, *const PIXELFORMATDE
 
 static mut WGL_GET_PROC_ADDRESS: Option<WglGetProcAddressFn> = None;
 static WGL_CHOOSE_PIXEL_FORMAT_ARB: OnceLock<WglChoosePixelFormatArbFn> = OnceLock::new();
-static mut GDI_CHOOSE_PIXEL_FORMAT: Option<ChoosePixelFormatFn> = None;
-static mut GDI_SET_PIXEL_FORMAT: Option<SetPixelFormatFn> = None;
-static ZINK_WGL_CHOOSE_PIXEL_FORMAT: OnceLock<ChoosePixelFormatFn> = OnceLock::new();
-static WINDOW_PROBES: LazyLock<Mutex<HashMap<isize, dxgi::SwapchainProbe>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static mut ZINK_WGL_CHOOSE_PIXEL_FORMAT: Option<ChoosePixelFormatFn> = None;
+static mut ZINK_WGL_SET_PIXEL_FORMAT: Option<SetPixelFormatFn> = None;
+pub(crate) static WINDOW_PROBE: OnceLock<dxgi::SwapchainProbe> = OnceLock::new();
 static COLOR_DECISION: OnceLock<ColorDecision> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug)]
@@ -227,9 +224,9 @@ struct ColorDecision {
     force_r10: bool,
 }
 
-pub(crate) fn probe_for_hwnd(hwnd: HWND) -> Option<dxgi::SwapchainProbe> {
-    WINDOW_PROBES.lock().get(&(hwnd.0 as isize)).copied()
-}
+// pub(crate) fn probe_for_hwnd(hwnd: HWND) -> Option<dxgi::SwapchainProbe> {
+//     WINDOW_PROBES.lock().get(&(hwnd.0 as isize)).copied()
+// }
 
 const WGL_COLOR_BITS_ARB: i32 = 0x2014;
 const WGL_RED_BITS_ARB: i32 = 0x2015;
@@ -239,22 +236,20 @@ const WGL_ALPHA_BITS_ARB: i32 = 0x201b;
 const WGL_PIXEL_TYPE_ARB: i32 = 0x2013;
 const WGL_TYPE_RGBA_ARB: i32 = 0x202b;
 
-fn farproc_as<T: Copy>(pfn: FARPROC) -> Option<T> {
-    if pfn.is_none() {
-        return None;
-    }
-    if std::mem::size_of::<T>() != std::mem::size_of::<FARPROC>() {
-        return None;
-    }
-    Some(unsafe { std::mem::transmute_copy(&pfn) })
-}
+// fn farproc_as<T: Copy>(pfn: FARPROC) -> Option<T> {
+//     pfn?;
+//     if std::mem::size_of::<T>() != std::mem::size_of::<FARPROC>() {
+//         return None;
+//     }
+//     Some(unsafe { std::mem::transmute_copy(&pfn) })
+// }
 
-fn farproc_from<T: Copy>(function: T) -> FARPROC {
-    if std::mem::size_of::<T>() != std::mem::size_of::<FARPROC>() {
-        return None;
-    }
-    Some(unsafe { std::mem::transmute_copy(&function) })
-}
+// fn farproc_from<T: Copy>(function: T) -> FARPROC {
+//     if std::mem::size_of::<T>() != std::mem::size_of::<FARPROC>() {
+//         return None;
+//     }
+//     Some(unsafe { std::mem::transmute_copy(&function) })
+// }
 
 fn probe_hwnd_override(hwnd: HWND) -> Option<dxgi::SwapchainProbe> {
     if unsafe { GetModuleHandleW(w!("SpecialK64.dll")) }.is_err() {
@@ -286,11 +281,11 @@ fn probe_hwnd_override(hwnd: HWND) -> Option<dxgi::SwapchainProbe> {
     }
 }
 
-pub(crate) fn refresh_probe_for_hwnd(hwnd: HWND) -> Option<dxgi::SwapchainProbe> {
-    let probed = probe_hwnd_override(hwnd)?;
-    WINDOW_PROBES.lock().insert(hwnd.0 as isize, probed);
-    Some(probed)
-}
+// pub(crate) fn refresh_probe_for_hwnd(hwnd: HWND) -> Option<dxgi::SwapchainProbe> {
+//     let probed = probe_hwnd_override(hwnd)?;
+//     WINDOW_PROBES.lock().insert(hwnd.0 as isize, probed);
+//     Some(probed)
+// }
 
 unsafe extern "system" fn color_probe_wnd_proc(
     hwnd: HWND,
@@ -535,15 +530,13 @@ fn c_name<'a>(name: PCSTR) -> Option<&'a str> {
 unsafe extern "system" fn zink_dev_addr(device: Device, p_name: PCSTR) -> PFN_vkVoidFunction {
     unsafe {
         let pfn = GDPA.unwrap_unchecked()(device, p_name.as_ptr().cast());
-        if pfn.is_none() {
-            return None;
+        if let Some(name) = c_name(p_name)
+            && let Some(wrapped) = vk::wrap_device(name, pfn)
+        {
+            wrapped
+        } else {
+            pfn
         }
-        if let Some(name) = c_name(p_name) {
-            if let Some(wrapped) = vk::wrap_device(name, pfn) {
-                return wrapped;
-            }
-        }
-        pfn
     }
 }
 
@@ -553,15 +546,13 @@ unsafe extern "system" fn zink_inst_addr(instance: Instance, p_name: PCSTR) -> P
         if instance != Instance::null() {
             _ = INSTANCE.set(instance);
         }
-        if pfn.is_none() {
-            return None;
+        if let Some(name) = c_name(p_name)
+            && let Some(wrapped) = vk::wrap_instance(name, pfn)
+        {
+            wrapped
+        } else {
+            pfn
         }
-        if let Some(name) = c_name(p_name) {
-            if let Some(wrapped) = vk::wrap_instance(name, pfn) {
-                return wrapped;
-            }
-        }
-        pfn
     }
 }
 
@@ -570,14 +561,14 @@ unsafe extern "system" fn zink_proc_addr(hmodule: HMODULE, proc: PCSTR) -> FARPR
         let pfn = GetProcAddress(hmodule, proc);
         match c_name(proc) {
             Some("vkGetDeviceProcAddr") => {
-                GDPA = std::mem::transmute(pfn);
+                GDPA = std::mem::transmute::<FARPROC, Option<PFN_vkGetDeviceProcAddr>>(pfn);
                 info!("get vkGetDeviceProcAddr");
-                std::mem::transmute(zink_dev_addr as *mut ())
+                std::mem::transmute::<*mut (), FARPROC>(zink_dev_addr as _)
             }
             Some("vkGetInstanceProcAddr") => {
-                GIPA = std::mem::transmute(pfn);
+                GIPA = std::mem::transmute::<FARPROC, Option<PFN_vkGetInstanceProcAddr>>(pfn);
                 info!("get vkGetInstanceProcAddr");
-                std::mem::transmute(zink_inst_addr as *mut ())
+                std::mem::transmute::<*mut (), FARPROC>(zink_inst_addr as _)
             }
             _ => pfn,
         }
@@ -597,37 +588,36 @@ fn r10_pixel_format_descriptor(mut pfd: PIXELFORMATDESCRIPTOR) -> PIXELFORMATDES
     pfd
 }
 
-unsafe extern "system" fn zink_gdi_choose_pixel_format(
+unsafe extern "system" fn zink_wgl_choose_pixel_format(
     hdc: HDC,
     p_pfd: *const PIXELFORMATDESCRIPTOR,
 ) -> i32 {
-    let original = unsafe { GDI_CHOOSE_PIXEL_FORMAT.unwrap_unchecked() };
+    let original = unsafe { ZINK_WGL_CHOOSE_PIXEL_FORMAT.unwrap_unchecked() };
     let force_r10 = color_decision().force_r10;
     if !force_r10 || p_pfd.is_null() {
         return unsafe { original(hdc, p_pfd) };
     }
 
     let pfd = r10_pixel_format_descriptor(unsafe { *p_pfd });
-    let zink = unsafe { *ZINK_WGL_CHOOSE_PIXEL_FORMAT.get().unwrap_unchecked() };
-    let index = unsafe { zink(hdc, &pfd) };
+    let index = unsafe { ZINK_WGL_CHOOSE_PIXEL_FORMAT.unwrap_unchecked()(hdc, &pfd) };
     if index > 0 {
-        info!("ChoosePixelFormat forced R10G10B10A2 -> pixel format {index}");
+        info!("wglChoosePixelFormat forced R10G10B10A2 -> pixel format {index}");
         return index;
     }
-    warn!("Zink ChoosePixelFormat R10 force failed, falling back to GDI32");
+    warn!("Zink wglChoosePixelFormat R10 force failed, falling back to original PFD");
     unsafe { original(hdc, p_pfd) }
 }
 
-unsafe extern "system" fn zink_gdi_set_pixel_format(
+unsafe extern "system" fn zink_wgl_set_pixel_format(
     hdc: HDC,
     format: i32,
     p_pfd: *const PIXELFORMATDESCRIPTOR,
 ) -> BOOL {
-    let original = unsafe { GDI_SET_PIXEL_FORMAT.unwrap_unchecked() };
+    let original = unsafe { ZINK_WGL_SET_PIXEL_FORMAT.unwrap_unchecked() };
     let hwnd = unsafe { WindowFromDC(hdc) };
     let force_r10 = color_decision().force_r10;
     info!(
-        "SetPixelFormat hwnd={:#x} format={format} force_r10={force_r10}",
+        "wglSetPixelFormat hwnd={:#x} format={format} force_r10={force_r10}",
         hwnd.0 as usize
     );
     if !force_r10 || p_pfd.is_null() {
@@ -635,29 +625,26 @@ unsafe extern "system" fn zink_gdi_set_pixel_format(
     }
 
     let pfd = r10_pixel_format_descriptor(unsafe { *p_pfd });
-    let zink = unsafe { *ZINK_WGL_CHOOSE_PIXEL_FORMAT.get().unwrap_unchecked() };
+    let zink = unsafe { ZINK_WGL_CHOOSE_PIXEL_FORMAT.unwrap_unchecked() };
     let index = unsafe { zink(hdc, &pfd) };
     if index > 0 {
-        info!("SetPixelFormat forced R10G10B10A2 -> pixel format {index}");
+        info!("wglSetPixelFormat forced R10G10B10A2 -> pixel format {index}");
         return unsafe { original(hdc, index, &pfd) };
     }
-    warn!("Zink SetPixelFormat R10 force failed, falling back to GDI32");
+    warn!("Zink wglSetPixelFormat R10 force failed, falling back to original format");
     unsafe { original(hdc, format, p_pfd) }
 }
 
 unsafe extern "system" fn zink_wgl_addr(p_name: PCSTR) -> FARPROC {
-    let pfn = unsafe { WGL_GET_PROC_ADDRESS?(p_name) };
-    if pfn.is_none() {
-        return None;
-    }
+    let pfn = unsafe { WGL_GET_PROC_ADDRESS.unwrap_unchecked()(p_name) };
     if let Some("wglChoosePixelFormatARB") = c_name(p_name) {
-        if let Some(real) = farproc_as::<WglChoosePixelFormatArbFn>(pfn) {
-            let _ = WGL_CHOOSE_PIXEL_FORMAT_ARB.set(real);
-            info!("resolved wglChoosePixelFormatARB through Zink WGL hook");
-            return farproc_from(wgl_choose_pixel_format_arb as WglChoosePixelFormatArbFn);
-        }
+        let _ = WGL_CHOOSE_PIXEL_FORMAT_ARB
+            .set(unsafe { transmute::<FARPROC, WglChoosePixelFormatArbFn>(pfn) });
+        info!("resolved wglChoosePixelFormatARB through Zink WGL hook");
+        unsafe { transmute::<WglChoosePixelFormatArbFn, FARPROC>(wgl_choose_pixel_format_arb) }
+    } else {
+        pfn
     }
-    pfn
 }
 
 fn formatter(
@@ -711,60 +698,12 @@ extern "system" fn setup(_: *mut c_void) -> u32 {
     if let Ok(handle) = unsafe { GetModuleHandleW(w!("opengl32.dll")) } {
         unsafe {
             WGL_GET_PROC_ADDRESS =
-                GetProcAddress(handle, s!("wglGetProcAddress")).map(|p| transmute(p))
+                GetProcAddress(handle, s!("wglGetProcAddress")).map(|p| transmute(p));
+            ZINK_WGL_CHOOSE_PIXEL_FORMAT =
+                GetProcAddress(handle, s!("wglChoosePixelFormat")).map(|p| transmute(p));
+            ZINK_WGL_SET_PIXEL_FORMAT =
+                GetProcAddress(handle, s!("wglSetPixelFormat")).map(|p| transmute(p));
         };
-        if let Ok(gdi) = unsafe { GetModuleHandleW(w!("gdi32.dll")) } {
-            let original_choose = unsafe { GetProcAddress(gdi, s!("ChoosePixelFormat")) };
-            let zink_choose = unsafe { GetProcAddress(handle, s!("wglChoosePixelFormat")) };
-            match (
-                farproc_as::<ChoosePixelFormatFn>(original_choose),
-                farproc_as::<ChoosePixelFormatFn>(zink_choose),
-            ) {
-                (Some(original), Some(zink)) => {
-                    let _ = ZINK_WGL_CHOOSE_PIXEL_FORMAT.set(zink);
-                    unsafe {
-                        GDI_CHOOSE_PIXEL_FORMAT = session
-                            .attach(original as _, zink_gdi_choose_pixel_format as _)
-                            .inspect_err(|error| {
-                                error!("GDI ChoosePixelFormat hook failed: {error:?}")
-                            })
-                            .map(|p| transmute(p))
-                            .ok()
-                    };
-                    if let Some(original_set) = farproc_as::<SetPixelFormatFn>(unsafe {
-                        GetProcAddress(gdi, s!("SetPixelFormat"))
-                    }) {
-                        unsafe {
-                            GDI_SET_PIXEL_FORMAT = session
-                                .attach(original_set as _, zink_gdi_set_pixel_format as _)
-                                .inspect_err(|error| {
-                                    error!("GDI SetPixelFormat hook failed: {error:?}")
-                                })
-                                .map(|p| transmute(p))
-                                .ok()
-                        };
-                    } else {
-                        error!("unable to resolve GDI32 SetPixelFormat");
-                    }
-                    // GLFW resolves its static GDI32 imports when the DLL loads.
-                    // Keep an EAT hook as well so both inline-resolved and
-                    // newly-resolved SetPixelFormat calls reach the wrapper.
-                    _ = session
-                        .attach_eat(gdi.0, "SetPixelFormat", zink_gdi_set_pixel_format as _)
-                        .inspect_err(|error| {
-                            error!("GDI SetPixelFormat EAT hook failed: {error:?}")
-                        });
-                    let choose_ready =
-                        unsafe { std::ptr::addr_of!(GDI_CHOOSE_PIXEL_FORMAT).read().is_some() };
-                    let set_ready =
-                        unsafe { std::ptr::addr_of!(GDI_SET_PIXEL_FORMAT).read().is_some() };
-                    info!("GDI WGL hooks: choose={choose_ready}, set={set_ready}");
-                }
-                _ => error!("unable to resolve ChoosePixelFormat for the WGL fallback hook"),
-            }
-        } else {
-            error!("gdi32.dll not found");
-        }
         _ = session
             .attach_iat(
                 handle.0,
@@ -774,6 +713,16 @@ extern "system" fn setup(_: *mut c_void) -> u32 {
             )
             .inspect_err(|error| error!("hook failed: {error:?}"));
         _ = session.attach_eat(handle.0, "wglGetProcAddress", zink_wgl_addr as _);
+        _ = session.attach_eat(
+            handle.0,
+            "wglChoosePixelFormat",
+            zink_wgl_choose_pixel_format as _,
+        );
+        _ = session.attach_eat(
+            handle.0,
+            "wglSetPixelFormat",
+            zink_wgl_set_pixel_format as _,
+        );
         std::mem::forget(session.commit());
         0
     } else {
