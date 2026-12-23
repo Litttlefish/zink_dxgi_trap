@@ -441,6 +441,58 @@ unsafe fn real_submit_without_virtual_waits(
         return unsafe { real(queue, submit_count, p_submits, fence) };
     }
 
+    const INLINE_SUBMIT_COUNT: usize = 4;
+    const INLINE_WAIT_COUNT: usize = 8;
+    let submit_count_usize = submit_count as usize;
+    if submit_count_usize <= INLINE_SUBMIT_COUNT
+        && submits.iter().all(|submit| {
+            submit.p_wait_semaphores.is_null()
+                || submit.wait_semaphore_count as usize <= INLINE_WAIT_COUNT
+        })
+    {
+        let mut filtered = [vk::SubmitInfo::default(); INLINE_SUBMIT_COUNT];
+        let mut semaphores = [[vk::Semaphore::null(); INLINE_WAIT_COUNT]; INLINE_SUBMIT_COUNT];
+        let mut stages =
+            [[vk::PipelineStageFlags::empty(); INLINE_WAIT_COUNT]; INLINE_SUBMIT_COUNT];
+
+        for (index, original) in submits.iter().enumerate() {
+            let wait_count = if original.p_wait_semaphores.is_null() {
+                0
+            } else {
+                original.wait_semaphore_count as usize
+            };
+            let mut kept = 0;
+            for wait_index in 0..wait_count {
+                let semaphore = unsafe { *original.p_wait_semaphores.add(wait_index) };
+                if virtual_acquire_take(semaphore) {
+                    continue;
+                }
+                let stage = if original.p_wait_dst_stage_mask.is_null() {
+                    vk::PipelineStageFlags::ALL_COMMANDS
+                } else {
+                    unsafe { *original.p_wait_dst_stage_mask.add(wait_index) }
+                };
+                semaphores[index][kept] = semaphore;
+                stages[index][kept] = stage;
+                kept += 1;
+            }
+            let mut submit = *original;
+            submit.wait_semaphore_count = kept as u32;
+            submit.p_wait_semaphores = if kept == 0 {
+                ptr::null()
+            } else {
+                semaphores[index].as_ptr()
+            };
+            submit.p_wait_dst_stage_mask = if kept == 0 {
+                ptr::null()
+            } else {
+                stages[index].as_ptr()
+            };
+            filtered[index] = submit;
+        }
+        return unsafe { real(queue, submit_count, filtered.as_ptr(), fence) };
+    }
+
     let mut semaphore_storage: Vec<Vec<vk::Semaphore>> = Vec::with_capacity(submits.len());
     let mut stage_storage: Vec<Vec<vk::PipelineStageFlags>> = Vec::with_capacity(submits.len());
     for submit in submits {

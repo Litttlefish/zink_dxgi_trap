@@ -90,7 +90,7 @@ relay 优先使用 `vkCreateDevice` 时额外创建的私有队列。创建前�
 
 私有 relay 启用时，应用自己的 `vkQueueSubmit` 和 `vkQueueSubmit2` 不再获取层内 `queue_lock`，Vulkan 对应用队列的外部同步要求仍由应用负责；共享队列回退时仍保留原来的队列锁。私有 relay 的 acquire signal、present timeline 和 idle 等待只由 `RELAY` 的独占 `Mutex` 串行，不再为私有队列取额外的每队列锁；共享队列回退时才按 `queue_lock` 再 `RELAY` 的顺序取锁。
 
-`vkQueueSubmit` 的包装还会识别 acquire 使用的虚拟 semaphore。这类 semaphore 的 CPU 就绪状态已经由 DXGI waitable 保证，提交时会把对应的 wait 从应用的 wait 列表中过滤掉，避免每帧为它发一次空的 Vulkan signal 提交。虚拟 semaphore 表有 64 个槽；带独立 fence 或不适合虚拟化的 acquire 会退回真实的 relay signal。
+`vkQueueSubmit` 的包装还会识别 acquire 使用的虚拟 semaphore。这类 semaphore 的 CPU 就绪状态已经由 DXGI waitable 保证，提交时会把对应的 wait 从应用的 wait 列表中过滤掉，避免每帧为它发一次空的 Vulkan signal 提交。虚拟 semaphore 表有 64 个槽；带独立 fence 或不适合虚拟化的 acquire 会退回真实的 relay signal。过滤后的 `SubmitInfo` 在常见负载下（最多 4 个 submit、每个最多 8 个 wait semaphore）使用栈数组构造，超过容量才退回 `Vec` 分配。
 
 `oldSwapchain` 重建时，层等待 relay 空闲并销毁旧 DXGI 交换链，然后把旧 Vulkan 句柄放进 `retired_swapchains`。此后对这个句柄的 acquire/present 返回 `OUT_OF_DATE`，直到 `vkDestroySwapchainKHR` 清理。
 
