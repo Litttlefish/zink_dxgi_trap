@@ -35,7 +35,7 @@ Mesa Zink
 
 层不创建真实的 Vulkan surface 或 swapchain。`vkCreateWin32SurfaceKHR` 只记录 HWND，并返回一个以 `0x2000_0000_0000` 起始的假句柄；`vkCreateSwapchainKHR` 同样返回假句柄。
 
-`vkGetPhysicalDeviceSurfaceSupportKHR` 报告图形队列支持该表面。`vkGetPhysicalDeviceSurfaceCapabilitiesKHR` 返回的尺寸优先采用一次性探测到的实际尺寸，否则采用当前窗口客户区。`minImageExtent` 是 `{1, 1}`，`maxImageExtent` 是物理设备的 `maxImageDimension2D`。当前 `surfaceFormats` 报告 `B8G8R8A8_UNORM` 和 `A2B10G10R10_UNORM_PACK32`，颜色空间都是 `SRGB_NONLINEAR`。
+`vkGetPhysicalDeviceSurfaceSupportKHR` 报告图形队列支持该表面。`vkGetPhysicalDeviceSurfaceCapabilitiesKHR` 返回的尺寸优先采用一次性探测到的实际尺寸，否则采用当前窗口客户区。当前 `surfaceFormats` 报告 `B8G8R8A8_UNORM` 和 `A2B10G10R10_UNORM_PACK32`，颜色空间都是 `SRGB_NONLINEAR`。
 
 `vkCreateSwapchainKHR` 按 Vulkan physical device 的 LUID 选择 DXGI 适配器，创建 D3D12 设备和 direct queue，并调用 `IDXGIFactory4::CreateSwapChainForHwnd`。交换链使用 `DXGI_SWAP_EFFECT_FLIP_DISCARD`、`B8G8R8A8_UNORM`、`DXGI_SCALING_NONE`、`ALPHA_MODE_IGNORE` 和 `FRAME_LATENCY_WAITABLE_OBJECT`。每个 backbuffer 通过 `GetBuffer` 取得，再经 `CreateSharedHandle` 创建共享句柄，导入为带 `D3D12_RESOURCE_BIT` 和 dedicated allocation 的 `VkImage`，直接返回给 Zink。像素数据不经过 CPU 复制。
 
@@ -114,7 +114,7 @@ max_frame_latency = 1
 profile = false
 ```
 
-`log_level` 默认是 `Info`。日志只输出到标准输出，由启动器或终端接收；层不创建日志文件。`min_image_count` 会传给 DXGI 交换链的 `BufferCount`，`max_frame_latency` 会通过 `SetMaximumFrameLatency` 设置，但 SK 可能把它覆盖为 1。
+`log_level` 默认是 `Info`。日志只输出到标准输出，由启动器或终端接收；层不创建日志文件。`min_image_count` 会传给 DXGI 交换链的 `BufferCount`，`max_frame_latency` 会通过 `SetMaximumFrameLatency` 设置。
 
 ### 性能数据
 
@@ -183,7 +183,7 @@ effective min_image_count=2, max_frame_latency=1, profile=false
 - 当前 `surfaceFormats` 只列出 `B8G8R8A8_UNORM` 和 `A2B10G10R10_UNORM_PACK32`，没有列出 R16F 格式和 HDR 颜色空间。R16F 的 WGL 与 DXGI 映射存在，但完整的 16 位 HDR 输出尚未验证。
 - `MAILBOX` 是 `Present(0, 0)` 的近似实现，不遵循 Vulkan MAILBOX 的严格旧帧丢弃语义。`IMMEDIATE` 依赖 DXGI tearing 支持。
 - `vkQueueSubmit2` 的包装没有过滤虚拟 acquire semaphore；当前 Zink 主要使用 `vkQueueSubmit`，如果以后改走提交 2 路径，需要重新检查 acquire 等待。
-- `QUEUE_LOCKS` 和 `RELAY` 路径可能有短暂的锁竞争，`Relay::submit_timeline` 在槽位复用时会在持锁期间等待旧 fence。长时间卡顿应先通过 `profile` 查看等待阶段，不建议用自旋锁替代现有锁。
+- `QUEUE_LOCKS` 和 `RELAY` 路径可能有短暂的锁竞争，`Relay::submit_timeline` 在槽位复用时会在持锁期间等待旧 fence。长时间卡顿应先通过 `profile` 查看等待阶段。
 
 ## 目录结构
 
