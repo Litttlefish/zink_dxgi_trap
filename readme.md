@@ -37,7 +37,7 @@ The other category is the WGL entry points exported by Zink: `wglGetProcAddress`
 
 The layer does not create real Vulkan surfaces or swapchains. `vkCreateWin32SurfaceKHR` only records the HWND and returns a fake handle starting at `0x2000_0000_0000`; `vkCreateSwapchainKHR` likewise returns a fake handle.
 
-`vkGetPhysicalDeviceSurfaceSupportKHR` reports that graphics queues support the surface. `vkGetPhysicalDeviceSurfaceCapabilitiesKHR` returns dimensions that prefer the actual size probed once, falling back to the current window client area. The current `surfaceFormats` reports `B8G8R8A8_UNORM` and `A2B10G10R10_UNORM_PACK32`, both with `SRGB_NONLINEAR` color space.
+`vkGetPhysicalDeviceSurfaceSupportKHR` reports that graphics queues support the surface. `vkGetPhysicalDeviceSurfaceCapabilitiesKHR` returns dimensions that prefer the actual size probed once, falling back to the current window client area. The current `surfaceFormats` reports `B8G8R8A8_UNORM`, `A2B10G10R10_UNORM_PACK32`, and `R16G16B16A16_SFLOAT`, all with `SRGB_NONLINEAR` color space. HDR color spaces are not yet probed from or forwarded to DXGI.
 
 `vkCreateSwapchainKHR` selects the DXGI adapter by the Vulkan physical device's LUID, creates a D3D12 device and direct queue, and calls `IDXGIFactory4::CreateSwapChainForHwnd`. The swapchain uses `DXGI_SWAP_EFFECT_FLIP_DISCARD`, `B8G8R8A8_UNORM`, `DXGI_SCALING_NONE`, `ALPHA_MODE_IGNORE`, and `FRAME_LATENCY_WAITABLE_OBJECT`. Each backbuffer is obtained via `GetBuffer`, then a shared handle is created via `CreateSharedHandle` and imported as a `VkImage` with `D3D12_RESOURCE_BIT` and dedicated allocation, returned directly to Zink. Pixel data does not go through a CPU copy.
 
@@ -84,7 +84,11 @@ The probe result is saved once by `WINDOW_PROBE` and is not repeated within the 
 
 `vkAcquireNextImageKHR` first waits on the DXGI waitable object, then reads the current backbuffer index. Each `BackendSwapchain` has an `acquired` field of type `CachePadded<AtomicU32>`, with `u32::MAX` indicating that no image is currently pending presentation. After a successful acquire, the index is recorded; present validates the index and clears it.
 
-Present does not wait on the CPU for rendering to complete. The layer hands the application's binary wait semaphore to an 8-slot Vulkan relay. Each slot uses a real `vkCmdFillBuffer` as an anchor and signals a shared Vulkan timeline semaphore, which is imported as a D3D12 fence via a shared handle. The D3D12 queue then waits on this timeline and calls DXGI `Present`once the value arrives. Relay submissions are serialized under per-queue locks and the global `RELAY` lock; old relay fences are waited on only when a slot is reused.
+Present does not wait on the CPU for rendering to complete. The layer puts the application's binary wait semaphores directly into a `vkQueueSubmit` with `commandBufferCount = 0` and signals the shared Vulkan timeline semaphore in the same submission. That semaphore is imported as a D3D12 fence via a shared handle. The D3D12 queue then waits on this timeline and calls DXGI `Present` once the value arrives. There is no anchor command, command pool, slot, or per-frame fence. Wait stage masks use `TOP_OF_PIPE`, and the stage and value arrays for up to 8 wait semaphores live on the stack; larger counts fall back to `Vec`.
+
+The relay prefers a private queue added while `vkCreateDevice` is called. Before creating the device, the layer queries queue family properties: it first tries a free queue in family 0, then a graphics, compute, or transfer family with capacity. If necessary it adds a queue create info for a family the application did not request. Extending an existing family copies the whole `pQueueCreateInfos` array and appends one priority to the corresponding `pQueuePriorities` array. If the modified device creation fails, it retries once with the original create info; if no family is available, it falls back to the shared family 0 graphics queue. On success the private queue is obtained through the original `vkGetDeviceQueue`, stored in the `DeviceRecord` instead of the application's queue table.
+
+With a private relay queue active, the layer's `vkQueueSubmit` and `vkQueueSubmit2` wrappers no longer take `queue_lock` for the application's own queues; the application remains responsible for Vulkan's external synchronization of its queues. The shared-queue fallback keeps the original queue lock. Private relay acquire signals, present timelines, and idle waits are serialized only by the exclusive `RELAY` mutex and do not take an extra per-queue lock; the shared-queue fallback takes `queue_lock` before `RELAY`.
 
 The `vkQueueSubmit` wrapper also recognizes virtual semaphores used by acquire. The CPU-side readiness of such semaphores is already guaranteed by the DXGI waitable, so during submission the corresponding wait is filtered out of the application's wait list, avoiding an empty Vulkan signal submission per frame for it. The virtual semaphore table has 64 slots; acquires with independent fences or otherwise unsuitable for virtualization fall back to real relay signals.
 
@@ -96,7 +100,7 @@ The global `STATE` uses `RwLock<WsiState>`. Devices, queues, surfaces, swapchain
 
 The DXGI backend also has two `RwLock<FxHashMap<..., Arc<...>>>` tables, `CONTEXTS` and `SWAPCHAINS`. Acquire and present obtain an `Arc<BackendSwapchain>`once at the start of the operation, then release the map read lock; this `Arc` keeps the underlying resources alive until the operation completes. The `acquisition` field also lives in this `BackendSwapchain`.
 
-`QUEUE_LOCKS` uses a read fast path: existing queue locks only take a read lock, upgrading to a write lock only when creating a lock for a new queue for the first time. The per-queue submission lock ensures that application submissions and relay submissions do not concurrently call the same `VkQueue`; `RELAY` itself still uses an exclusive `Mutex`because its command buffers, slots, and fences are mutable state.
+`QUEUE_LOCKS` uses a read fast path: existing queue locks only take a read lock, upgrading to a write lock only when creating a lock for a new queue for the first time. In the shared-queue fallback, the per-queue submission lock keeps application submissions and relay submissions from concurrently calling the same `VkQueue`; the private-queue path relies only on the exclusive `RELAY` `Mutex`. `RELAY` itself still needs that mutex because its `last_timeline` and queue submissions need serialization.
 
 ## Configuration
 
@@ -180,12 +184,12 @@ Common failure messages:
 ## Known Limitations
 
 - Only covers the small set of Vulkan functions actually used by the current Zink WGL path. It does not have complete swapchain image synchronization, queries, layer interfaces, or all present modes.
-- A single `vkQueuePresentKHR` supports only one swapchain; the relay selects the first graphics queue in the record. Multi-surface, multi-window, and multi-device concurrent scenarios are not fully supported.
+- A single `vkQueuePresentKHR` supports only one swapchain. The relay is a process-wide singleton and uses the first `VkDevice` record with a private relay queue. Multi-surface, multi-window, and multi-device concurrent scenarios are not fully supported.
 - Probing is performed once per process via a temporary window. If SK's format, HDR, or size overrides change during process runtime, the layer does not re-probe.
-- The current `surfaceFormats` only lists `B8G8R8A8_UNORM` and `A2B10G10R10_UNORM_PACK32`, without R16F formats or HDR color spaces. The R16F WGL and DXGI mapping exists, but full 16-bit HDR output has not been verified.
+- `surfaceFormats` now lists R16F, but all formats use `SRGB_NONLINEAR`; scRGB/HDR10 and other HDR color spaces are not probed from or forwarded to DXGI. The R16F WGL and DXGI mapping exists, but full 16-bit HDR output has not been verified.
 - `MAILBOX` is an approximation using `Present(0, 0)` and does not follow Vulkan MAILBOX's strict old-frame discard semantics. `IMMEDIATE` depends on DXGI tearing support.
 - `vkQueueSubmit2` wrapper does not filter virtual acquire semaphores; Zink currently mainly uses `vkQueueSubmit`, and if it switches to the submit2 path in the future, acquire waits need to be re-examined.
-- The `QUEUE_LOCKS` and `RELAY` paths may experience brief lock contention; `Relay::submit_timeline` waits on old fences while holding the lock when reusing slots. For long stalls, check the wait stages via `profile` first.
+- A private relay queue depends on rewriting the `vkCreateDevice` queue create info and on driver support. If the modified creation fails, no family has spare capacity, or the private queue cannot be retrieved, the layer falls back to the shared graphics queue and keeps `queue_lock`. For long stalls, check the wait stages via `profile` and look for `vkCreateDevice: private relay queue` or `relay queue fallback` in the log.
 
 ## Structure
 

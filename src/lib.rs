@@ -417,6 +417,7 @@ unsafe extern "system" fn wgl_choose_pixel_format_arb(
 pub(crate) struct DeviceRecord {
     pub(crate) physical_device: PhysicalDevice,
     pub(crate) instance: Instance,
+    pub(crate) relay_queue: Option<QueueRecord>,
 }
 
 #[derive(Clone, Copy)]

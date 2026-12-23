@@ -23,11 +23,12 @@ use crossbeam_utils::CachePadded;
 use log::{debug, error, info, warn};
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::mem::{size_of, transmute_copy};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow};
@@ -167,6 +168,7 @@ unsafe fn device_function<T: Copy>(device: Device, name: &CStr) -> Result<T, Str
 struct RelayFns {
     queue_submit: vk::PFN_vkQueueSubmit,
     wait_semaphores: vk::PFN_vkWaitSemaphores,
+    queue_wait_idle: vk::PFN_vkQueueWaitIdle,
 }
 
 impl RelayFns {
@@ -175,6 +177,7 @@ impl RelayFns {
             Ok(Self {
                 queue_submit: device_function(device, c"vkQueueSubmit")?,
                 wait_semaphores: device_function(device, c"vkWaitSemaphores")?,
+                queue_wait_idle: device_function(device, c"vkQueueWaitIdle")?,
             })
         }
     }
@@ -184,23 +187,41 @@ struct Relay {
     device: Device,
     queue: Queue,
     fns: RelayFns,
+    private: bool,
     last_timeline: Option<(vk::Semaphore, u64)>,
 }
 
 static RELAY: OnceLock<Mutex<Option<Relay>>> = OnceLock::new();
+static PRIVATE_RELAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn refresh_private_relay_active() {
+    let active = STATE
+        .read()
+        .devices
+        .values()
+        .any(|record| record.relay_queue.is_some());
+    PRIVATE_RELAY_ACTIVE.store(active, Ordering::Release);
+}
 
 impl Relay {
-    unsafe fn new(record: DeviceRecord, queue_record: QueueRecord) -> Result<Self, String> {
+    unsafe fn new(
+        record: DeviceRecord,
+        queue_record: QueueRecord,
+        private: bool,
+    ) -> Result<Self, String> {
         let device = queue_record.device;
         let fns = unsafe { RelayFns::load(device, record.instance)? };
         info!(
-            "created Vulkan relay on queue family {}",
-            queue_record.family
+            "created Vulkan relay on {} queue family {} queue={:#x}",
+            if private { "private" } else { "shared" },
+            queue_record.family,
+            queue_record.queue.as_raw()
         );
         Ok(Self {
             device,
             queue: queue_record.queue,
             fns,
+            private,
             last_timeline: None,
         })
     }
@@ -213,8 +234,19 @@ impl Relay {
         timeline: vk::Semaphore,
         value: u64,
     ) -> Result<(), String> {
-        let wait_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_semaphores.len()];
-        let wait_values = vec![0u64; wait_semaphores.len()];
+        let wait_count = wait_semaphores.len();
+        let inline_stages = [vk::PipelineStageFlags::TOP_OF_PIPE; 8];
+        let inline_values = [0u64; 8];
+        let wait_stages: Cow<'_, [vk::PipelineStageFlags]> = if wait_count <= inline_stages.len() {
+            Cow::Borrowed(&inline_stages[..wait_count])
+        } else {
+            Cow::Owned(vec![vk::PipelineStageFlags::TOP_OF_PIPE; wait_count])
+        };
+        let wait_values: Cow<'_, [u64]> = if wait_count <= inline_values.len() {
+            Cow::Borrowed(&inline_values[..wait_count])
+        } else {
+            Cow::Owned(vec![0u64; wait_count])
+        };
         let signal_values = [value];
         let signals = [timeline];
         let mut timeline_info = vk::TimelineSemaphoreSubmitInfo {
@@ -266,6 +298,14 @@ impl Relay {
     }
 
     unsafe fn wait_idle(&mut self) {
+        if self.private {
+            let result = unsafe { (self.fns.queue_wait_idle)(self.queue) };
+            if result != VkResult::SUCCESS {
+                warn!("vkQueueWaitIdle(relay) failed: {result:?}");
+            }
+            self.last_timeline = None;
+            return;
+        }
         let Some((timeline, value)) = self.last_timeline else {
             return;
         };
@@ -286,8 +326,15 @@ impl Relay {
     }
 }
 
-fn relay_records() -> Result<(DeviceRecord, QueueRecord), String> {
+fn relay_records() -> Result<(DeviceRecord, QueueRecord, bool), String> {
     let state = STATE.read();
+    if let Some((record, queue_record)) = state
+        .devices
+        .values()
+        .find_map(|record| record.relay_queue.map(|relay_queue| (*record, relay_queue)))
+    {
+        return Ok((record, queue_record, true));
+    }
     let queue_record = state
         .queues
         .values()
@@ -299,10 +346,10 @@ fn relay_records() -> Result<(DeviceRecord, QueueRecord), String> {
         .get(&queue_record.device.as_raw())
         .copied()
         .ok_or_else(|| "the relay queue has no device record".to_owned())?;
-    Ok((record, queue_record))
+    Ok((record, queue_record, false))
 }
 
-/// 在图形队列上异步 signal acquire semaphore 或 fence。
+/// 在 relay 队列上异步 signal acquire semaphore 或 fence。
 unsafe fn relay_acquire_signal(
     signal: Option<vk::Semaphore>,
     fence: Option<vk::Fence>,
@@ -310,12 +357,15 @@ unsafe fn relay_acquire_signal(
     if signal.is_none() && fence.is_none() {
         return Ok(());
     }
-    let (record, queue_record) = relay_records()?;
-    let lock = queue_lock(queue_record.queue);
-    let _queue_guard = lock.lock();
+    let (record, queue_record, private) = relay_records()?;
+    let _queue_guard = if private {
+        None
+    } else {
+        Some(queue_lock(queue_record.queue).lock())
+    };
     let mut relay = RELAY.get_or_init(|| Mutex::new(None)).lock();
     if relay.is_none() {
-        *relay = Some(unsafe { Relay::new(record, queue_record)? });
+        *relay = Some(unsafe { Relay::new(record, queue_record, private)? });
     }
     unsafe { relay.as_mut().unwrap().submit_signal_only(signal, fence) }
 }
@@ -326,12 +376,15 @@ unsafe fn relay_present_timeline(
     timeline: vk::Semaphore,
     value: u64,
 ) -> Result<(), String> {
-    let (record, queue_record) = relay_records()?;
-    let lock = queue_lock(queue_record.queue);
-    let _queue_guard = lock.lock();
+    let (record, queue_record, private) = relay_records()?;
+    let _queue_guard = if private {
+        None
+    } else {
+        Some(queue_lock(queue_record.queue).lock())
+    };
     let mut relay = RELAY.get_or_init(|| Mutex::new(None)).lock();
     if relay.is_none() {
-        *relay = Some(unsafe { Relay::new(record, queue_record)? });
+        *relay = Some(unsafe { Relay::new(record, queue_record, private)? });
     }
     unsafe {
         relay
@@ -343,11 +396,14 @@ unsafe fn relay_present_timeline(
 
 /// 释放含 timeline signal 的旧交换链前，等待层里仍在飞的 relay 命令。
 pub(crate) unsafe fn relay_wait_idle() {
-    let Ok((_record, queue_record)) = relay_records() else {
+    let Ok((_record, queue_record, private)) = relay_records() else {
         return;
     };
-    let lock = queue_lock(queue_record.queue);
-    let _queue_guard = lock.lock();
+    let _queue_guard = if private {
+        None
+    } else {
+        Some(queue_lock(queue_record.queue).lock())
+    };
     let mut relay = RELAY.get_or_init(|| Mutex::new(None)).lock();
     if let Some(relay) = relay.as_mut() {
         unsafe {
@@ -442,6 +498,9 @@ unsafe extern "system" fn zink_queue_submit(
     p_submits: *const vk::SubmitInfo<'_>,
     fence: vk::Fence,
 ) -> VkResult {
+    if PRIVATE_RELAY_ACTIVE.load(Ordering::Acquire) {
+        return unsafe { real_submit_without_virtual_waits(queue, submit_count, p_submits, fence) };
+    }
     let lock = queue_lock(queue);
     let _guard = lock.lock();
     unsafe { real_submit_without_virtual_waits(queue, submit_count, p_submits, fence) }
@@ -453,9 +512,100 @@ unsafe extern "system" fn zink_queue_submit2(
     p_submits: *const vk::SubmitInfo2<'_>,
     fence: vk::Fence,
 ) -> VkResult {
-    let lock = queue_lock(queue);
-    let _guard = lock.lock();
-    unsafe { QUEUE_SUBMIT2.get().unwrap_unchecked()(queue, submit_count, p_submits, fence) }
+    if PRIVATE_RELAY_ACTIVE.load(Ordering::Acquire) {
+        unsafe { QUEUE_SUBMIT2.get().unwrap_unchecked()(queue, submit_count, p_submits, fence) }
+    } else {
+        let lock = queue_lock(queue);
+        let _guard = lock.lock();
+        unsafe { QUEUE_SUBMIT2.get().unwrap_unchecked()(queue, submit_count, p_submits, fence) }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RelayQueuePlan {
+    family: u32,
+    index: u32,
+    priority: f32,
+    existing_entry: Option<usize>,
+}
+
+fn query_queue_families(
+    instance: Instance,
+    physical_device: PhysicalDevice,
+) -> Result<Vec<vk::QueueFamilyProperties>, String> {
+    let get_properties: vk::PFN_vkGetPhysicalDeviceQueueFamilyProperties =
+        unsafe { instance_function(instance, c"vkGetPhysicalDeviceQueueFamilyProperties")? };
+    let mut count = 0u32;
+    unsafe { get_properties(physical_device, &mut count, ptr::null_mut()) };
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut properties = vec![vk::QueueFamilyProperties::default(); count as usize];
+    unsafe { get_properties(physical_device, &mut count, properties.as_mut_ptr()) };
+    properties.truncate(count as usize);
+    Ok(properties)
+}
+
+fn select_relay_queue_plan(
+    properties: &[vk::QueueFamilyProperties],
+    queue_infos: &[vk::DeviceQueueCreateInfo<'_>],
+) -> Option<RelayQueuePlan> {
+    let mut requested = vec![0u32; properties.len()];
+    for info in queue_infos {
+        if let Some(count) = requested.get_mut(info.queue_family_index as usize) {
+            *count = count.saturating_add(info.queue_count);
+        }
+    }
+
+    let candidate = |family: usize| -> Option<RelayQueuePlan> {
+        let properties = properties.get(family)?;
+        let requested_count = requested.get(family).copied().unwrap_or(0);
+        if requested_count >= properties.queue_count {
+            return None;
+        }
+        let existing_entry = queue_infos
+            .iter()
+            .position(|info| info.queue_family_index as usize == family);
+        let priority = existing_entry
+            .and_then(|index| {
+                let info = &queue_infos[index];
+                if info.queue_count > 0 && !info.p_queue_priorities.is_null() {
+                    Some(unsafe { *info.p_queue_priorities })
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0.0);
+        Some(RelayQueuePlan {
+            family: family as u32,
+            index: requested_count,
+            priority,
+            existing_entry,
+        })
+    };
+
+    if let Some(plan) = candidate(0) {
+        return Some(plan);
+    }
+
+    let queue_flags = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER;
+    for family in 1..properties.len() {
+        if requested[family] == 0 || !properties[family].queue_flags.intersects(queue_flags) {
+            continue;
+        }
+        if let Some(plan) = candidate(family) {
+            return Some(plan);
+        }
+    }
+    for family in 1..properties.len() {
+        if requested[family] != 0 || !properties[family].queue_flags.intersects(queue_flags) {
+            continue;
+        }
+        if let Some(plan) = candidate(family) {
+            return Some(plan);
+        }
+    }
+    None
 }
 
 unsafe extern "system" fn zink_create(
@@ -464,16 +614,142 @@ unsafe extern "system" fn zink_create(
     p_allocator: *const AllocationCallbacks<'_>,
     p_device: *mut Device,
 ) -> VkResult {
-    let result = unsafe {
-        CREATE_DEVICE.get().unwrap_unchecked()(
-            physical_device,
-            p_create_info,
-            p_allocator,
-            p_device,
-        )
+    let original_create_info = if p_create_info.is_null() {
+        None
+    } else {
+        Some(unsafe { &*p_create_info })
     };
+    let instance = INSTANCE.get().copied().unwrap_or(Instance::null());
+    let mut owned_priorities: Vec<Vec<f32>> = Vec::new();
+    let mut queue_infos: Vec<vk::DeviceQueueCreateInfo<'_>> = Vec::new();
+    let mut modified_create_info: Option<vk::DeviceCreateInfo<'_>> = None;
+    let mut relay_plan: Option<RelayQueuePlan> = None;
+
+    if let Some(original) = original_create_info
+        && instance != Instance::null()
+    {
+        match query_queue_families(instance, physical_device) {
+            Ok(properties) => {
+                let infos: &[vk::DeviceQueueCreateInfo<'_>] = if original.queue_create_info_count
+                    > 0
+                    && !original.p_queue_create_infos.is_null()
+                {
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            original.p_queue_create_infos,
+                            original.queue_create_info_count as usize,
+                        )
+                    }
+                } else {
+                    &[]
+                };
+                if let Some(selected) = select_relay_queue_plan(&properties, infos) {
+                    queue_infos.extend_from_slice(infos);
+                    if let Some(entry_index) = selected.existing_entry {
+                        let original_info = infos[entry_index];
+                        let mut priorities = if original_info.queue_count > 0
+                            && !original_info.p_queue_priorities.is_null()
+                        {
+                            unsafe {
+                                std::slice::from_raw_parts(
+                                    original_info.p_queue_priorities,
+                                    original_info.queue_count as usize,
+                                )
+                            }
+                            .to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        priorities.push(selected.priority);
+                        owned_priorities.push(priorities);
+                        let pointer = owned_priorities.last().unwrap().as_ptr();
+                        let info = &mut queue_infos[entry_index];
+                        info.queue_count = info.queue_count.saturating_add(1);
+                        info.p_queue_priorities = pointer;
+                    } else {
+                        owned_priorities.push(vec![selected.priority]);
+                        let pointer = owned_priorities.last().unwrap().as_ptr();
+                        let mut info = vk::DeviceQueueCreateInfo::default();
+                        info.queue_family_index = selected.family;
+                        info.queue_count = 1;
+                        info.p_queue_priorities = pointer;
+                        queue_infos.push(info);
+                    }
+                    let mut modified = *original;
+                    modified.queue_create_info_count = queue_infos.len() as u32;
+                    modified.p_queue_create_infos = queue_infos.as_ptr();
+                    modified_create_info = Some(modified);
+                    relay_plan = Some(selected);
+                    info!(
+                        "vkCreateDevice: requesting private relay queue family={} index={} priority={}",
+                        selected.family, selected.index, selected.priority
+                    );
+                } else {
+                    info!(
+                        "vkCreateDevice: no spare queue family for private relay queue; falling back to shared graphics queue"
+                    );
+                }
+            }
+            Err(error) => warn!(
+                "vkCreateDevice: queue family query failed: {error}; falling back to shared graphics queue"
+            ),
+        }
+    }
+
+    let call_create = |create_info: *const DeviceCreateInfo<'_>| unsafe {
+        CREATE_DEVICE.get().unwrap_unchecked()(physical_device, create_info, p_allocator, p_device)
+    };
+    let mut result = if let Some(modified) = modified_create_info.as_ref() {
+        call_create(modified as *const _)
+    } else {
+        call_create(p_create_info)
+    };
+    let mut private_queue_created = result.result().is_ok() && relay_plan.is_some();
+    if result.result().is_err() && relay_plan.is_some() {
+        warn!(
+            "vkCreateDevice with private relay queue failed: {result:?}; retrying with original device create info"
+        );
+        result = call_create(p_create_info);
+        private_queue_created = false;
+    }
+
     if result.result().is_ok() {
         let device = unsafe { *p_device };
+        let mut relay_queue = None;
+        if private_queue_created {
+            let plan = relay_plan.unwrap();
+            match unsafe {
+                instance_function::<vk::PFN_vkGetDeviceQueue>(instance, c"vkGetDeviceQueue")
+            } {
+                Ok(get_queue) => {
+                    let mut queue = Queue::null();
+                    unsafe { get_queue(device, plan.family, plan.index, &mut queue) };
+                    if queue != Queue::null() {
+                        relay_queue = Some(QueueRecord {
+                            device,
+                            queue,
+                            family: plan.family,
+                        });
+                        info!(
+                            "vkCreateDevice: private relay queue family={} index={} queue={:#x}",
+                            plan.family,
+                            plan.index,
+                            queue.as_raw()
+                        );
+                    } else {
+                        warn!(
+                            "vkGetDeviceQueue returned a null private relay queue; falling back to shared graphics queue"
+                        );
+                    }
+                }
+                Err(error) => warn!(
+                    "vkGetDeviceQueue unavailable for private relay queue: {error}; falling back to shared graphics queue"
+                ),
+            }
+        }
+        if relay_queue.is_none() {
+            info!("vkCreateDevice: relay queue fallback: shared graphics queue");
+        }
         info!(
             "vkCreateDevice physical_device={:#x}, device={:#x}",
             physical_device.as_raw(),
@@ -481,9 +757,11 @@ unsafe extern "system" fn zink_create(
         );
         let record = DeviceRecord {
             physical_device,
-            instance: INSTANCE.get().copied().unwrap_or(Instance::null()),
+            instance,
+            relay_queue,
         };
         STATE.write().devices.insert(device.as_raw(), record);
+        refresh_private_relay_active();
     } else {
         warn!("vkCreateDevice failed: {result:?}");
     }
@@ -495,6 +773,22 @@ unsafe extern "system" fn zink_destroy(
     p_allocator: *const AllocationCallbacks<'_>,
 ) {
     info!("vkDestroyDevice device={:#x}", device.as_raw());
+    {
+        let mut relay = RELAY.get_or_init(|| Mutex::new(None)).lock();
+        if relay.as_ref().is_some_and(|relay| relay.device == device)
+            && let Some(mut relay) = relay.take()
+        {
+            unsafe {
+                relay.wait_idle();
+            }
+        }
+    }
+    {
+        let mut state = STATE.write();
+        let _ = state.devices.remove(&device.as_raw());
+        state.queues.retain(|_, record| record.device != device);
+    }
+    refresh_private_relay_active();
     unsafe {
         DESTROY_DEVICE.get().unwrap_unchecked()(device, p_allocator);
     }

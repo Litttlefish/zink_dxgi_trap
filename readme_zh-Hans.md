@@ -37,7 +37,7 @@ Mesa Zink
 
 层不创建真实的 Vulkan surface 或 swapchain。`vkCreateWin32SurfaceKHR` 只记录 HWND，并返回一个以 `0x2000_0000_0000` 起始的假句柄；`vkCreateSwapchainKHR` 同样返回假句柄。
 
-`vkGetPhysicalDeviceSurfaceSupportKHR` 报告图形队列支持该表面。`vkGetPhysicalDeviceSurfaceCapabilitiesKHR` 返回的尺寸优先采用一次性探测到的实际尺寸，否则采用当前窗口客户区。当前 `surfaceFormats` 报告 `B8G8R8A8_UNORM` 和 `A2B10G10R10_UNORM_PACK32`，颜色空间都是 `SRGB_NONLINEAR`。
+`vkGetPhysicalDeviceSurfaceSupportKHR` 报告图形队列支持该表面。`vkGetPhysicalDeviceSurfaceCapabilitiesKHR` 返回的尺寸优先采用一次性探测到的实际尺寸，否则采用当前窗口客户区。当前 `surfaceFormats` 报告 `B8G8R8A8_UNORM`、`A2B10G10R10_UNORM_PACK32` 和 `R16G16B16A16_SFLOAT`，颜色空间都是 `SRGB_NONLINEAR`；HDR 颜色空间仍未从 DXGI 探测或传递。
 
 `vkCreateSwapchainKHR` 按 Vulkan physical device 的 LUID 选择 DXGI 适配器，创建 D3D12 设备和 direct queue，并调用 `IDXGIFactory4::CreateSwapChainForHwnd`。交换链使用 `DXGI_SWAP_EFFECT_FLIP_DISCARD`、`B8G8R8A8_UNORM`、`DXGI_SCALING_NONE`、`ALPHA_MODE_IGNORE` 和 `FRAME_LATENCY_WAITABLE_OBJECT`。每个 backbuffer 通过 `GetBuffer` 取得，再经 `CreateSharedHandle` 创建共享句柄，导入为带 `D3D12_RESOURCE_BIT` 和 dedicated allocation 的 `VkImage`，直接返回给 Zink。像素数据不经过 CPU 复制。
 
@@ -84,7 +84,11 @@ struct SwapchainProbe {
 
 `vkAcquireNextImageKHR` 先等待 DXGI waitable 对象，再读取当前 backbuffer 索引。每个 `BackendSwapchain` 有 `CachePadded<AtomicU32>` 类型的 `acquired`，以 `u32::MAX` 表示当前没有待展示图像。acquire 成功后记录索引，present 校验索引并清除。
 
-Present 不在 CPU 上等待渲染完成。层把应用提交的二进制 wait semaphore 交给一个 8 槽的 Vulkan relay。每个槽用真实 `vkCmdFillBuffer` 做锚点并 signal 一个共享的 Vulkan timeline semaphore，该 semaphore 通过共享句柄导入为 D3D12 fence。D3D12 队列随后等待这个 timeline，值到达后调用 DXGI `Present`。relay 提交在每队列锁和全局 `RELAY` 锁下串行，槽位复用时才等待旧的 relay fence。
+Present 不在 CPU 上等待渲染完成。层把应用提交的二进制 wait semaphore 直接放进一个 `commandBufferCount = 0` 的 `vkQueueSubmit`，并在同一提交中 signal 共享的 Vulkan timeline semaphore。该 semaphore 通过共享句柄导入为 D3D12 fence，D3D12 队列随后等待这个 timeline，值到达后调用 DXGI `Present`。这里没有锚点命令、command pool、槽位或逐帧 fence。等待 stage mask 使用 `TOP_OF_PIPE`，前 8 个 wait semaphore 对应的 stage 和值数组放在栈上，超过后才退回 `Vec`。
+
+relay 优先使用 `vkCreateDevice` 时额外创建的私有队列。创建前会查询 queue family 属性，先尝试 family 0 的空闲 queue，再尝试有 graphics、compute 或 transfer 能力且还有空位的其它 family；必要时给一个原本未请求的 family 新增 queue create info。扩展已有 family 时会复制整个 `pQueueCreateInfos` 数组，并把对应的 `pQueuePriorities` 数组加长一个元素。修改后的 `vkCreateDevice` 失败会用原始 create info 重试一次；找不到可用队列 family 时回退到共享的 family 0 graphics queue。成功创建后通过原始 `vkGetDeviceQueue` 取回私有队列，不把它记录进应用的队列表，而是存入对应的 `DeviceRecord`。
+
+私有 relay 启用时，应用自己的 `vkQueueSubmit` 和 `vkQueueSubmit2` 不再获取层内 `queue_lock`，Vulkan 对应用队列的外部同步要求仍由应用负责；共享队列回退时仍保留原来的队列锁。私有 relay 的 acquire signal、present timeline 和 idle 等待只由 `RELAY` 的独占 `Mutex` 串行，不再为私有队列取额外的每队列锁；共享队列回退时才按 `queue_lock` 再 `RELAY` 的顺序取锁。
 
 `vkQueueSubmit` 的包装还会识别 acquire 使用的虚拟 semaphore。这类 semaphore 的 CPU 就绪状态已经由 DXGI waitable 保证，提交时会把对应的 wait 从应用的 wait 列表中过滤掉，避免每帧为它发一次空的 Vulkan signal 提交。虚拟 semaphore 表有 64 个槽；带独立 fence 或不适合虚拟化的 acquire 会退回真实的 relay signal。
 
@@ -96,7 +100,7 @@ Present 不在 CPU 上等待渲染完成。层把应用提交的二进制 wait s
 
 DXGI 后端还有 `CONTEXTS` 和 `SWAPCHAINS` 两张 `RwLock<FxHashMap<..., Arc<...>>>` 表。acquire 和 present 在操作开始时取得一次 `Arc<BackendSwapchain>`，随后释放 map 的读锁；这个 `Arc` 在操作完成前保持底层资源存活。`acquisition` 字段也位于这个 `BackendSwapchain` 中。
 
-`QUEUE_LOCKS` 使用读快路径：已存在的队列锁只取读锁，第一次为新队列创建锁时才升级为写锁。每个队列的提交锁保证应用提交与 relay 提交不会在同一 `VkQueue` 上并发调用，`RELAY` 本身仍使用独占 `Mutex`，因为它的命令缓冲、槽位和 fence 都是可变状态。
+`QUEUE_LOCKS` 使用读快路径：已存在的队列锁只取读锁，第一次为新队列创建锁时才升级为写锁。共享队列回退时，每个队列的提交锁保证应用提交与 relay 提交不会在同一 `VkQueue` 上并发调用；私有队列路径只依赖 `RELAY` 的独占 `Mutex`。`RELAY` 本身仍需要该互斥量，因为 `last_timeline` 和队列提交需要串行。
 
 ## 配置
 
@@ -180,12 +184,12 @@ effective min_image_count=2, max_frame_latency=1, profile=false
 ## 已知限制
 
 - 只覆盖当前 Zink WGL 路径实际使用的少量 Vulkan 函数。它没有完整的换链图像同步、查询、层接口和所有呈现模式。
-- 一次 `vkQueuePresentKHR` 只支持一个交换链；relay 选择记录中的第一个 graphics queue。多表面、多窗口、多设备并发场景没有完整支持。
+- 一次 `vkQueuePresentKHR` 只支持一个交换链；relay 是进程级单实例，优先使用第一条有私有队列的 `VkDevice` 记录。多表面、多窗口、多设备并发场景没有完整支持。
 - 探测通过一个进程级临时窗口进行一次。SK 的格式、HDR 和尺寸覆盖如果在进程运行期间改变，层不会重新探测。
-- 当前 `surfaceFormats` 只列出 `B8G8R8A8_UNORM` 和 `A2B10G10R10_UNORM_PACK32`，没有列出 R16F 格式和 HDR 颜色空间。R16F 的 WGL 与 DXGI 映射存在，但完整的 16 位 HDR 输出尚未验证。
+- 当前 `surfaceFormats` 虽已列出 R16F，但所有格式都使用 `SRGB_NONLINEAR`，没有从 DXGI 探测和传递 scRGB/HDR10 等颜色空间。R16F 的 WGL 与 DXGI 映射存在，完整的 16 位 HDR 输出尚未验证。
 - `MAILBOX` 是 `Present(0, 0)` 的近似实现，不遵循 Vulkan MAILBOX 的严格旧帧丢弃语义。`IMMEDIATE` 依赖 DXGI tearing 支持。
 - `vkQueueSubmit2` 的包装没有过滤虚拟 acquire semaphore；当前 Zink 主要使用 `vkQueueSubmit`，如果以后改走提交 2 路径，需要重新检查 acquire 等待。
-- `QUEUE_LOCKS` 和 `RELAY` 路径可能有短暂的锁竞争，`Relay::submit_timeline` 在槽位复用时会在持锁期间等待旧 fence。长时间卡顿应先通过 `profile` 查看等待阶段。
+- 私有 relay 队列依赖 `vkCreateDevice` 的队列 create info 改写和驱动支持；扩展后的创建失败、family 没有空位或取不到私有队列时，会退回共享 graphics queue 并保留 `queue_lock`。长时间卡顿应先通过 `profile` 查看等待阶段，并核对日志里的 `vkCreateDevice: private relay queue` 或 `relay queue fallback` 行。
 
 ## 目录结构
 
