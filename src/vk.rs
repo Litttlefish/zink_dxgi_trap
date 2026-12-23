@@ -19,6 +19,7 @@ use ash::vk::{
     Result as VkResult, SurfaceCapabilitiesKHR, SurfaceFormatKHR, SurfaceKHR,
     SurfaceTransformFlagsKHR, SwapchainCreateInfoKHR, SwapchainKHR, Win32SurfaceCreateInfoKHR,
 };
+use crossbeam_utils::CachePadded;
 use log::{debug, error, info, warn};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -48,8 +49,8 @@ fn queue_lock(queue: Queue) -> &'static Mutex<()> {
 }
 
 const VIRTUAL_SEMAPHORE_SLOTS: usize = 64;
-static VIRTUAL_ACQUIRE: LazyLock<[AtomicU64; VIRTUAL_SEMAPHORE_SLOTS]> =
-    LazyLock::new(|| std::array::from_fn(|_| AtomicU64::new(0)));
+static VIRTUAL_ACQUIRE: LazyLock<[CachePadded<AtomicU64>; VIRTUAL_SEMAPHORE_SLOTS]> =
+    LazyLock::new(|| std::array::from_fn(|_| CachePadded::from(AtomicU64::default())));
 
 /// Mark an acquire semaphore already available through the CPU waitable.
 fn virtual_acquire_mark(semaphore: vk::Semaphore) -> bool {

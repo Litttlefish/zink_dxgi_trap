@@ -562,29 +562,23 @@ unsafe extern "system" fn zink_wgl_choose_pixel_format(
                 let index = unsafe { ZINK_WGL_CHOOSE_PIXEL_FORMAT.unwrap_unchecked()(hdc, &pfd) };
                 if index > 0 {
                     info!("wglChoosePixelFormat forced R10G10B10A2 -> pixel format {index}");
-                    index
-                } else {
-                    unsafe { original(hdc, p_pfd) }
+                    return index;
                 }
+                warn!("Zink wglChoosePixelFormat force R10 failed, falling back to original PFD")
             }
             ash::vk::Format::R16G16B16A16_SFLOAT => {
                 let pfd = r16_pixel_format_descriptor(unsafe { *p_pfd });
                 let index = unsafe { ZINK_WGL_CHOOSE_PIXEL_FORMAT.unwrap_unchecked()(hdc, &pfd) };
                 if index > 0 {
                     info!("wglChoosePixelFormat forced R16G16B16A16 -> pixel format {index}");
-                    index
-                } else {
-                    unsafe { original(hdc, p_pfd) }
+                    return index;
                 }
+                warn!("Zink wglChoosePixelFormat force R16 failed, falling back to original PFD")
             }
-            _ => {
-                warn!("Zink wglChoosePixelFormat R16 force failed, falling back to original PFD");
-                unsafe { original(hdc, p_pfd) }
-            }
+            _ => unreachable!(),
         }
-    } else {
-        unsafe { original(hdc, p_pfd) }
     }
+    unsafe { original(hdc, p_pfd) }
 }
 
 unsafe extern "system" fn zink_wgl_set_pixel_format(
@@ -606,10 +600,9 @@ unsafe extern "system" fn zink_wgl_set_pixel_format(
                 let index = unsafe { zink(hdc, &pfd) };
                 if index > 0 {
                     info!("wglSetPixelFormat forced R10G10B10A2 -> pixel format {index}");
-                    unsafe { original(hdc, index, &pfd) }
-                } else {
-                    unsafe { original(hdc, format, p_pfd) }
+                    return unsafe { original(hdc, index, &pfd) };
                 }
+                warn!("Zink wglChoosePixelFormat R10 force failed, falling back to original PFD");
             }
             ash::vk::Format::R16G16B16A16_SFLOAT => {
                 let pfd = r16_pixel_format_descriptor(unsafe { *p_pfd });
@@ -617,19 +610,14 @@ unsafe extern "system" fn zink_wgl_set_pixel_format(
                 let index = unsafe { zink(hdc, &pfd) };
                 if index > 0 {
                     info!("wglSetPixelFormat forced R16G16B16A16 -> pixel format {index}");
-                    unsafe { original(hdc, index, &pfd) }
-                } else {
-                    unsafe { original(hdc, format, p_pfd) }
+                    return unsafe { original(hdc, index, &pfd) };
                 }
-            }
-            _ => {
                 warn!("Zink wglChoosePixelFormat R16 force failed, falling back to original PFD");
-                unsafe { original(hdc, format, p_pfd) }
             }
+            _ => unreachable!(),
         }
-    } else {
-        unsafe { original(hdc, format, p_pfd) }
     }
+    unsafe { original(hdc, format, p_pfd) }
 }
 
 unsafe extern "system" fn zink_wgl_addr(p_name: PCSTR) -> FARPROC {

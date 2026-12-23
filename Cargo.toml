@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-ash = "0.38"
+ash = "0.38.*"
 neohook = "0.17.*"
-windows-core = "0.101"
-windows = { version = "0.101", features = [
+windows-core = "0.101.*"
+windows = { version = "0.101.*", features = [
     "Win32_Graphics",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D12",
@@ -24,8 +24,9 @@ windows = { version = "0.101", features = [
 serde = { version = "1.*", features = ["derive"] }
 toml = "1.*"
 log = "0.4.*"
-flexi_logger = { version = "0.32", features = ["async"] }
+flexi_logger = { version = "0.32.*", features = ["async"] }
 parking_lot = "0.13.0"
+crossbeam-utils = "0.8.*"
 
 [lib]
 crate-type = ["cdylib"]
