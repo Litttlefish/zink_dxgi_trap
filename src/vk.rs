@@ -402,20 +402,24 @@ impl Relay {
             let signal_values = [value];
             let signals = [timeline];
             let command_buffers = [slot.command_buffer];
-            let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default();
-            timeline_info.wait_semaphore_value_count = wait_values.len() as u32;
-            timeline_info.p_wait_semaphore_values = wait_values.as_ptr();
-            timeline_info.signal_semaphore_value_count = 1;
-            timeline_info.p_signal_semaphore_values = signal_values.as_ptr();
-            let mut submit = vk::SubmitInfo::default();
-            submit.p_next = (&mut timeline_info as *mut vk::TimelineSemaphoreSubmitInfo).cast();
-            submit.wait_semaphore_count = wait_semaphores.len() as u32;
-            submit.p_wait_semaphores = wait_semaphores.as_ptr();
-            submit.p_wait_dst_stage_mask = wait_stages.as_ptr();
-            submit.command_buffer_count = 1;
-            submit.p_command_buffers = command_buffers.as_ptr();
-            submit.signal_semaphore_count = 1;
-            submit.p_signal_semaphores = signals.as_ptr();
+            let mut timeline_info = vk::TimelineSemaphoreSubmitInfo {
+                wait_semaphore_value_count: wait_values.len() as _,
+                p_wait_semaphore_values: wait_values.as_ptr(),
+                signal_semaphore_value_count: 1,
+                p_signal_semaphore_values: signal_values.as_ptr(),
+                ..Default::default()
+            };
+            let submit = vk::SubmitInfo {
+                p_next: &mut timeline_info as *mut _ as _,
+                wait_semaphore_count: wait_semaphores.len() as _,
+                p_wait_semaphores: wait_semaphores.as_ptr(),
+                p_wait_dst_stage_mask: wait_stages.as_ptr(),
+                command_buffer_count: 1,
+                p_command_buffers: command_buffers.as_ptr(),
+                signal_semaphore_count: 1,
+                p_signal_semaphores: signals.as_ptr(),
+                ..Default::default()
+            };
 
             let result = (fns.queue_submit)(queue, 1, &submit, slot.fence);
             if result != VkResult::SUCCESS {
@@ -433,9 +437,11 @@ impl Relay {
         fence: Option<vk::Fence>,
     ) -> Result<(), String> {
         let signals = [signal.unwrap_or(vk::Semaphore::null())];
-        let mut submit = vk::SubmitInfo::default();
-        submit.signal_semaphore_count = u32::from(signal.is_some());
-        submit.p_signal_semaphores = signals.as_ptr();
+        let submit = vk::SubmitInfo {
+            signal_semaphore_count: signal.is_some() as _,
+            p_signal_semaphores: signals.as_ptr(),
+            ..Default::default()
+        };
         let result = unsafe {
             (self.fns.queue_submit)(self.queue, 1, &submit, fence.unwrap_or(vk::Fence::null()))
         };
@@ -823,8 +829,7 @@ unsafe extern "system" fn surface_capabilities(
     }
     let extent = WINDOW_PROBE
         .get()
-        .map(|p| p.dimension)
-        .flatten()
+        .and_then(|p| p.dimension)
         .unwrap_or(Extent2D { width, height });
     let mut properties = PhysicalDeviceProperties::default();
     unsafe {
@@ -1286,11 +1291,10 @@ unsafe extern "system" fn queue_present(
         return VkResult::ERROR_INITIALIZATION_FAILED;
     }
 
-    STATE
-        .lock()
-        .swapchains
-        .get_mut(&swapchain)
-        .map(|chain| chain.acquired = None);
+    if let Some(chain) = STATE.lock().swapchains.get_mut(&swapchain) {
+        chain.acquired = None
+    }
+
     if !info.p_results.is_null() {
         unsafe {
             *info.p_results = VkResult::SUCCESS;

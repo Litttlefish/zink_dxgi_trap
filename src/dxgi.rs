@@ -87,7 +87,6 @@ fn vk_format_for_dxgi(format: DXGI_FORMAT) -> Option<vk::Format> {
 
 /// Create a short-lived swapchain on the real HWND so Special K can apply its
 /// overrides before the layer asks Zink to commit to a WGL pixel format.
-
 unsafe extern "system" fn color_probe_wnd_proc(
     hwnd: HWND,
     message: u32,
@@ -431,8 +430,10 @@ fn physical_device_luid(
         unsafe { instance_function(instance, c"vkGetPhysicalDeviceProperties2")? };
 
     let mut id = vk::PhysicalDeviceIDProperties::default();
-    let mut properties = vk::PhysicalDeviceProperties2::default();
-    properties.p_next = (&mut id as *mut vk::PhysicalDeviceIDProperties).cast();
+    let mut properties = vk::PhysicalDeviceProperties2 {
+        p_next: &mut id as *mut _ as _,
+        ..Default::default()
+    };
     unsafe {
         get_properties(physical_device, &mut properties);
     }
@@ -534,21 +535,26 @@ unsafe fn create_ready_timeline(
     };
     let mut handle_guard = SharedHandleGuard::new(handle);
 
-    let mut timeline = vk::SemaphoreTypeCreateInfo::default();
-    timeline.semaphore_type = vk::SemaphoreType::TIMELINE;
-    timeline.initial_value = 0;
-    let mut create_info = vk::SemaphoreCreateInfo::default();
-    create_info.p_next = (&mut timeline as *mut vk::SemaphoreTypeCreateInfo).cast();
+    let create_info = vk::SemaphoreCreateInfo {
+        p_next: &mut vk::SemaphoreTypeCreateInfo {
+            semaphore_type: vk::SemaphoreType::TIMELINE,
+            initial_value: 0,
+            ..Default::default()
+        } as *mut _ as _,
+        ..Default::default()
+    };
     let mut semaphore = vk::Semaphore::null();
     let result = unsafe { create_semaphore(device, &create_info, ptr::null(), &mut semaphore) };
     if result != vk::Result::SUCCESS {
         return Err(format!("vkCreateSemaphore(timeline) failed: {result:?}"));
     }
 
-    let mut import = vk::ImportSemaphoreWin32HandleInfoKHR::default();
-    import.semaphore = semaphore;
-    import.handle_type = vk::ExternalSemaphoreHandleTypeFlags::D3D12_FENCE;
-    import.handle = handle.0 as isize;
+    let import = vk::ImportSemaphoreWin32HandleInfoKHR {
+        semaphore,
+        handle_type: vk::ExternalSemaphoreHandleTypeFlags::D3D12_FENCE,
+        handle: handle.0 as _,
+        ..Default::default()
+    };
     let result = unsafe { import_semaphore(device, &import) };
     if result != vk::Result::SUCCESS {
         unsafe {
@@ -579,6 +585,7 @@ pub(super) fn tearing_supported() -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn import_backbuffer(
     context: &DxgiContext,
     device: vk::Device,
@@ -603,8 +610,10 @@ fn import_backbuffer(
             .map_err(|error| format!("CreateSharedHandle(backbuffer) failed: {error}"))?;
         let mut guard = SharedHandleGuard::new(shared_handle);
 
-        let mut external = ExternalMemoryImageCreateInfo::default();
-        external.handle_types = ExternalMemoryHandleTypeFlags::D3D12_RESOURCE;
+        let mut external = ExternalMemoryImageCreateInfo {
+            handle_types: ExternalMemoryHandleTypeFlags::D3D12_RESOURCE,
+            ..Default::default()
+        };
         let image_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
@@ -670,12 +679,15 @@ fn import_backbuffer(
             })
             .ok_or_else(|| "no DEVICE_LOCAL memory type accepts the D3D12 resource".to_owned())?;
 
-        let mut dedicated = MemoryDedicatedAllocateInfo::default();
-        dedicated.image = image;
-        let mut import = ImportMemoryWin32HandleInfoKHR::default();
-        import.handle_type = vk::ExternalMemoryHandleTypeFlags::D3D12_RESOURCE;
-        import.handle = image_fns.shared_handle.0 as isize;
-        import.p_next = (&mut dedicated as *mut MemoryDedicatedAllocateInfo).cast();
+        let mut import = ImportMemoryWin32HandleInfoKHR {
+            handle_type: vk::ExternalMemoryHandleTypeFlags::D3D12_RESOURCE,
+            handle: image_fns.shared_handle.0 as _,
+            p_next: &mut MemoryDedicatedAllocateInfo {
+                image,
+                ..Default::default()
+            } as *mut _ as _,
+            ..Default::default()
+        };
         let allocation = vk::MemoryAllocateInfo::default()
             .allocation_size(requirements.size)
             .memory_type_index(memory_type_index)
@@ -697,6 +709,7 @@ fn import_backbuffer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create_swapchain(
     handle: u64,
     device: vk::Device,

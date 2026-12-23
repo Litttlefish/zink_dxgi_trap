@@ -201,7 +201,10 @@ pub(crate) fn configured_min_image_count() -> u32 {
 }
 
 pub(crate) fn configured_max_frame_latency() -> u32 {
-    CONFIG.max_frame_latency.unwrap_or(1).clamp(1, 16)
+    CONFIG
+        .max_frame_latency
+        .unwrap_or(1)
+        .clamp(1, MAX_IMAGE_COUNT)
 }
 
 type WglGetProcAddressFn = unsafe extern "system" fn(PCSTR) -> FARPROC;
@@ -233,57 +236,6 @@ const WGL_ALPHA_BITS_ARB: i32 = 0x201b;
 const WGL_PIXEL_TYPE_ARB: i32 = 0x2013;
 const WGL_TYPE_RGBA_ARB: i32 = 0x202b;
 const WGL_TYPE_RGBA_FLOAT_ARB: i32 = 0x21a0;
-
-// fn farproc_as<T: Copy>(pfn: FARPROC) -> Option<T> {
-//     pfn?;
-//     if std::mem::size_of::<T>() != std::mem::size_of::<FARPROC>() {
-//         return None;
-//     }
-//     Some(unsafe { std::mem::transmute_copy(&pfn) })
-// }
-
-// fn farproc_from<T: Copy>(function: T) -> FARPROC {
-//     if std::mem::size_of::<T>() != std::mem::size_of::<FARPROC>() {
-//         return None;
-//     }
-//     Some(unsafe { std::mem::transmute_copy(&function) })
-// }
-
-// fn probe_hwnd_override(hwnd: HWND) -> Option<dxgi::SwapchainProbe> {
-//     if unsafe { GetModuleHandleW(w!("SpecialK64.dll")) }.is_err() {
-//         return None;
-//     }
-//     if hwnd.0.is_null() {
-//         warn!("WGL SK probe: HDC has no window");
-//         return None;
-//     }
-//     let mut rect = RECT::default();
-//     if let Err(error) = unsafe { GetClientRect(hwnd, &mut rect) } {
-//         warn!("wglChoosePixelFormatARB: GetClientRect failed: {error:?}");
-//         return None;
-//     }
-//     let width = (rect.right - rect.left).max(1) as u32;
-//     let height = (rect.bottom - rect.top).max(1) as u32;
-//     match dxgi::probe_swapchain(hwnd, width, height) {
-//         Some(probe) => {
-//             info!(
-//                 "SK swapchain probe hwnd={:#x}: request={}x{} BGRA8 -> actual={}x{} {:?}",
-//                 hwnd.0 as usize, width, height, probe.width, probe.height, probe.format
-//             );
-//             Some(probe)
-//         }
-//         _ => {
-//             warn!("SK swapchain probe failed");
-//             None
-//         }
-//     }
-// }
-
-// pub(crate) fn refresh_probe_for_hwnd(hwnd: HWND) -> Option<dxgi::SwapchainProbe> {
-//     let probed = probe_hwnd_override(hwnd)?;
-//     WINDOW_PROBES.lock().insert(hwnd.0 as isize, probed);
-//     Some(probed)
-// }
 
 fn r10_attrib_list(original: *const i32) -> Vec<i32> {
     let mut result = Vec::new();
