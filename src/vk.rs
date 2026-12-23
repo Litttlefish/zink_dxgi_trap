@@ -3,10 +3,11 @@
 use crate::WINDOW_PROBE;
 use crate::dxgi;
 use crate::metrics;
-use crate::probe_hwnd_override;
 use crate::{
     DeviceRecord, INSTANCE, MAX_IMAGE_COUNT, QueueRecord, STATE, SurfaceRecord, SwapchainRecord,
 };
+use ash::vk::PFN_vkGetPhysicalDeviceProperties;
+use ash::vk::PhysicalDeviceProperties;
 use ash::vk::{
     self, AllocationCallbacks, ColorSpaceKHR, CompositeAlphaFlagsKHR, Device, DeviceCreateInfo,
     Extent2D, Format, Handle, ImageUsageFlags, Instance, PFN_vkAcquireNextImageKHR,
@@ -720,9 +721,6 @@ unsafe extern "system" fn create_surface(
         warn!("vkCreateWin32SurfaceKHR: HWND is not a live window");
         return VkResult::ERROR_INITIALIZATION_FAILED;
     }
-    if let Some(probe) = probe_hwnd_override(hwnd) {
-        _ = WINDOW_PROBE.set(probe)
-    }
     let record = {
         let mut state = STATE.lock();
         let id = state.next_handle();
@@ -796,7 +794,7 @@ unsafe extern "system" fn surface_support(
 }
 
 unsafe extern "system" fn surface_capabilities(
-    _physical_device: PhysicalDevice,
+    physical_device: PhysicalDevice,
     surface: SurfaceKHR,
     p_capabilities: *mut SurfaceCapabilitiesKHR,
 ) -> VkResult {
@@ -823,18 +821,33 @@ unsafe extern "system" fn surface_capabilities(
     if width == 0 || height == 0 {
         return VkResult::ERROR_OUT_OF_DATE_KHR;
     }
-    let (width, height) = WINDOW_PROBE
+    let extent = WINDOW_PROBE
         .get()
-        .map(|probe| (probe.width, probe.height))
-        .unwrap_or((width, height));
-    let extent = Extent2D { width, height };
+        .map(|p| p.dimension)
+        .flatten()
+        .unwrap_or(Extent2D { width, height });
+    let mut properties = PhysicalDeviceProperties::default();
+    unsafe {
+        instance_function::<PFN_vkGetPhysicalDeviceProperties>(
+            *INSTANCE.get().unwrap_unchecked(),
+            c"vkGetPhysicalDeviceProperties",
+        )
+        .unwrap_unchecked()(physical_device, &mut properties)
+    };
+    let max_extent = properties.limits.max_image_dimension2_d;
     unsafe {
         *p_capabilities = SurfaceCapabilitiesKHR {
             min_image_count: crate::configured_min_image_count(),
             max_image_count: MAX_IMAGE_COUNT,
             current_extent: extent,
-            min_image_extent: extent,
-            max_image_extent: extent,
+            min_image_extent: Extent2D {
+                width: 1,
+                height: 1,
+            },
+            max_image_extent: Extent2D {
+                width: max_extent,
+                height: max_extent,
+            },
             max_image_array_layers: 1,
             supported_transforms: SurfaceTransformFlagsKHR::IDENTITY,
             current_transform: SurfaceTransformFlagsKHR::IDENTITY,

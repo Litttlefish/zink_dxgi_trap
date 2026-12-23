@@ -117,12 +117,10 @@ use windows::Win32::{
         OpenGL::PIXELFORMATDESCRIPTOR,
     },
     System::{LibraryLoader::*, Threading::*},
-    UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, RegisterClassW, WNDCLASSW,
-        WS_POPUP,
-    },
 };
 use windows_core::*;
+
+use crate::dxgi::probe_swapchain;
 
 #[derive(Debug, Default, Deserialize, PartialEq, Eq, Clone, Copy)]
 enum ConfigLogLevel {
@@ -217,12 +215,11 @@ static WGL_CHOOSE_PIXEL_FORMAT_ARB: OnceLock<WglChoosePixelFormatArbFn> = OnceLo
 static mut ZINK_WGL_CHOOSE_PIXEL_FORMAT: Option<ChoosePixelFormatFn> = None;
 static mut ZINK_WGL_SET_PIXEL_FORMAT: Option<SetPixelFormatFn> = None;
 pub(crate) static WINDOW_PROBE: OnceLock<dxgi::SwapchainProbe> = OnceLock::new();
-static COLOR_DECISION: OnceLock<ColorDecision> = OnceLock::new();
 
-#[derive(Clone, Copy, Debug)]
-struct ColorDecision {
-    force_r10: bool,
-}
+// #[derive(Clone, Copy, Debug)]
+// struct ColorDecision {
+//     force_r10: bool,
+// }
 
 // pub(crate) fn probe_for_hwnd(hwnd: HWND) -> Option<dxgi::SwapchainProbe> {
 //     WINDOW_PROBES.lock().get(&(hwnd.0 as isize)).copied()
@@ -235,6 +232,7 @@ const WGL_BLUE_BITS_ARB: i32 = 0x2019;
 const WGL_ALPHA_BITS_ARB: i32 = 0x201b;
 const WGL_PIXEL_TYPE_ARB: i32 = 0x2013;
 const WGL_TYPE_RGBA_ARB: i32 = 0x202b;
+const WGL_TYPE_RGBA_FLOAT_ARB: i32 = 0x21a0;
 
 // fn farproc_as<T: Copy>(pfn: FARPROC) -> Option<T> {
 //     pfn?;
@@ -251,123 +249,41 @@ const WGL_TYPE_RGBA_ARB: i32 = 0x202b;
 //     Some(unsafe { std::mem::transmute_copy(&function) })
 // }
 
-fn probe_hwnd_override(hwnd: HWND) -> Option<dxgi::SwapchainProbe> {
-    if unsafe { GetModuleHandleW(w!("SpecialK64.dll")) }.is_err() {
-        return None;
-    }
-    if hwnd.0.is_null() {
-        warn!("WGL SK probe: HDC has no window");
-        return None;
-    }
-    let mut rect = RECT::default();
-    if let Err(error) = unsafe { GetClientRect(hwnd, &mut rect) } {
-        warn!("wglChoosePixelFormatARB: GetClientRect failed: {error:?}");
-        return None;
-    }
-    let width = (rect.right - rect.left).max(1) as u32;
-    let height = (rect.bottom - rect.top).max(1) as u32;
-    match dxgi::probe_swapchain(hwnd, width, height) {
-        Ok(probe) => {
-            info!(
-                "SK swapchain probe hwnd={:#x}: request={}x{} BGRA8 -> actual={}x{} {:?}",
-                hwnd.0 as usize, width, height, probe.width, probe.height, probe.format
-            );
-            Some(probe)
-        }
-        Err(error) => {
-            warn!("SK swapchain probe failed: {error}");
-            None
-        }
-    }
-}
+// fn probe_hwnd_override(hwnd: HWND) -> Option<dxgi::SwapchainProbe> {
+//     if unsafe { GetModuleHandleW(w!("SpecialK64.dll")) }.is_err() {
+//         return None;
+//     }
+//     if hwnd.0.is_null() {
+//         warn!("WGL SK probe: HDC has no window");
+//         return None;
+//     }
+//     let mut rect = RECT::default();
+//     if let Err(error) = unsafe { GetClientRect(hwnd, &mut rect) } {
+//         warn!("wglChoosePixelFormatARB: GetClientRect failed: {error:?}");
+//         return None;
+//     }
+//     let width = (rect.right - rect.left).max(1) as u32;
+//     let height = (rect.bottom - rect.top).max(1) as u32;
+//     match dxgi::probe_swapchain(hwnd, width, height) {
+//         Some(probe) => {
+//             info!(
+//                 "SK swapchain probe hwnd={:#x}: request={}x{} BGRA8 -> actual={}x{} {:?}",
+//                 hwnd.0 as usize, width, height, probe.width, probe.height, probe.format
+//             );
+//             Some(probe)
+//         }
+//         _ => {
+//             warn!("SK swapchain probe failed");
+//             None
+//         }
+//     }
+// }
 
 // pub(crate) fn refresh_probe_for_hwnd(hwnd: HWND) -> Option<dxgi::SwapchainProbe> {
 //     let probed = probe_hwnd_override(hwnd)?;
 //     WINDOW_PROBES.lock().insert(hwnd.0 as isize, probed);
 //     Some(probed)
 // }
-
-unsafe extern "system" fn color_probe_wnd_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
-}
-
-fn create_color_probe_window() -> std::result::Result<HWND, String> {
-    const PROBE_WIDTH: i32 = 854;
-    const PROBE_HEIGHT: i32 = 480;
-    unsafe {
-        let module =
-            GetModuleHandleW(None).map_err(|error| format!("GetModuleHandleW failed: {error}"))?;
-        let instance = HINSTANCE(module.0);
-        let class_name = w!("ZinkDXGIProbe");
-        let window_class = WNDCLASSW {
-            style: Default::default(),
-            lpfnWndProc: Some(color_probe_wnd_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: instance,
-            hIcon: Default::default(),
-            hCursor: Default::default(),
-            hbrBackground: Default::default(),
-            lpszMenuName: PCWSTR::null(),
-            lpszClassName: class_name,
-        };
-        _ = RegisterClassW(&window_class);
-        CreateWindowExW(
-            Default::default(),
-            class_name,
-            class_name,
-            WS_POPUP,
-            0,
-            0,
-            PROBE_WIDTH,
-            PROBE_HEIGHT,
-            None,
-            None,
-            Some(instance),
-            None,
-        )
-        .map_err(|error| format!("CreateWindowExW failed: {error}"))
-    }
-}
-
-fn probe_color_decision() -> ColorDecision {
-    let no_force = ColorDecision { force_r10: false };
-    if unsafe { GetModuleHandleW(w!("SpecialK64.dll")) }.is_err() {
-        return no_force;
-    }
-    let hwnd = match create_color_probe_window() {
-        Ok(hwnd) => hwnd,
-        Err(error) => {
-            warn!("could not create the one-shot WGL color probe window: {error}");
-            return no_force;
-        }
-    };
-    let result = dxgi::probe_swapchain(hwnd, 114, 514);
-    let _ = unsafe { DestroyWindow(hwnd) };
-    match result {
-        Ok(probe) => {
-            let force_r10 = probe.format == ash::vk::Format::A2B10G10R10_UNORM_PACK32;
-            info!(
-                "SK one-shot WGL color probe hwnd={:#x}: BGRA8 -> {}x{} {:?}, force_r10={force_r10}",
-                hwnd.0 as usize, probe.width, probe.height, probe.format
-            );
-            ColorDecision { force_r10 }
-        }
-        Err(error) => {
-            warn!("SK one-shot WGL color probe failed: {error}");
-            no_force
-        }
-    }
-}
-
-fn color_decision() -> ColorDecision {
-    *COLOR_DECISION.get_or_init(probe_color_decision)
-}
 
 fn r10_attrib_list(original: *const i32) -> Vec<i32> {
     let mut result = Vec::new();
@@ -412,6 +328,49 @@ fn r10_attrib_list(original: *const i32) -> Vec<i32> {
     result
 }
 
+fn r16_attrib_list(original: *const i32) -> Vec<i32> {
+    let mut result = Vec::new();
+    if !original.is_null() {
+        let mut cursor = original;
+        for _ in 0..128 {
+            let key = unsafe { *cursor };
+            if key == 0 {
+                break;
+            }
+            let value = unsafe { *cursor.add(1) };
+            if !matches!(
+                key,
+                WGL_COLOR_BITS_ARB
+                    | WGL_RED_BITS_ARB
+                    | WGL_GREEN_BITS_ARB
+                    | WGL_BLUE_BITS_ARB
+                    | WGL_ALPHA_BITS_ARB
+                    | WGL_PIXEL_TYPE_ARB
+            ) {
+                result.push(key);
+                result.push(value);
+            }
+            cursor = unsafe { cursor.add(2) };
+        }
+    }
+    result.extend_from_slice(&[
+        WGL_RED_BITS_ARB,
+        16,
+        WGL_GREEN_BITS_ARB,
+        16,
+        WGL_BLUE_BITS_ARB,
+        16,
+        WGL_ALPHA_BITS_ARB,
+        16,
+        WGL_COLOR_BITS_ARB,
+        64,
+        WGL_PIXEL_TYPE_ARB,
+        WGL_TYPE_RGBA_FLOAT_ARB,
+        0,
+    ]);
+    result
+}
+
 unsafe extern "system" fn wgl_choose_pixel_format_arb(
     hdc: HDC,
     pi_attrib_list: *const i32,
@@ -421,36 +380,74 @@ unsafe extern "system" fn wgl_choose_pixel_format_arb(
     num_formats: *mut u32,
 ) -> BOOL {
     let real = unsafe { *WGL_CHOOSE_PIXEL_FORMAT_ARB.get().unwrap_unchecked() };
-    let force_r10 = color_decision().force_r10;
-    if force_r10 {
-        let forced = r10_attrib_list(pi_attrib_list);
-        let result = unsafe {
-            real(
-                hdc,
-                forced.as_ptr(),
-                pf_attrib_list,
-                max_formats,
-                formats,
-                num_formats,
-            )
-        };
-        if result.as_bool() {
-            let count = if num_formats.is_null() {
-                0
-            } else {
-                unsafe { *num_formats }
-            };
-            info!(
-                "wglChoosePixelFormatARB forced R10G10B10A2: formats={count}, first={:#x}",
-                if formats.is_null() || count == 0 {
-                    0
-                } else {
-                    unsafe { *formats }
+    if let Some(overrided) = probe_swapchain().format {
+        match overrided {
+            ash::vk::Format::A2B10G10R10_UNORM_PACK32 => {
+                let forced = r10_attrib_list(pi_attrib_list);
+                let result = unsafe {
+                    real(
+                        hdc,
+                        forced.as_ptr(),
+                        pf_attrib_list,
+                        max_formats,
+                        formats,
+                        num_formats,
+                    )
+                };
+                if result.as_bool() {
+                    let count = if num_formats.is_null() {
+                        0
+                    } else {
+                        unsafe { *num_formats }
+                    };
+                    info!(
+                        "wglChoosePixelFormatARB forced R10G10B10A2: formats={count}, first={:#x}",
+                        if formats.is_null() || count == 0 {
+                            0
+                        } else {
+                            unsafe { *formats }
+                        }
+                    );
+                    return result;
                 }
-            );
-            return result;
+                warn!(
+                    "wglChoosePixelFormatARB R10 force failed, falling back to original attributes"
+                );
+            }
+            ash::vk::Format::R16G16B16A16_SFLOAT => {
+                let forced = r16_attrib_list(pi_attrib_list);
+                let result = unsafe {
+                    real(
+                        hdc,
+                        forced.as_ptr(),
+                        pf_attrib_list,
+                        max_formats,
+                        formats,
+                        num_formats,
+                    )
+                };
+                if result.as_bool() {
+                    let count = if num_formats.is_null() {
+                        0
+                    } else {
+                        unsafe { *num_formats }
+                    };
+                    info!(
+                        "wglChoosePixelFormatARB forced R16G16B16A16: formats={count}, first={:#x}",
+                        if formats.is_null() || count == 0 {
+                            0
+                        } else {
+                            unsafe { *formats }
+                        }
+                    );
+                    return result;
+                }
+                warn!(
+                    "wglChoosePixelFormatARB R16 force failed, falling back to original attributes"
+                );
+            }
+            _ => unreachable!(),
         }
-        warn!("wglChoosePixelFormatARB R10 force failed, falling back to original attributes");
     }
     unsafe {
         real(
@@ -588,24 +585,54 @@ fn r10_pixel_format_descriptor(mut pfd: PIXELFORMATDESCRIPTOR) -> PIXELFORMATDES
     pfd
 }
 
+fn r16_pixel_format_descriptor(mut pfd: PIXELFORMATDESCRIPTOR) -> PIXELFORMATDESCRIPTOR {
+    pfd.cColorBits = 64;
+    pfd.cRedBits = 16;
+    pfd.cRedShift = 0;
+    pfd.cGreenBits = 16;
+    pfd.cGreenShift = 16;
+    pfd.cBlueBits = 16;
+    pfd.cBlueShift = 32;
+    pfd.cAlphaBits = 16;
+    pfd.cAlphaShift = 48;
+    pfd
+}
+
 unsafe extern "system" fn zink_wgl_choose_pixel_format(
     hdc: HDC,
     p_pfd: *const PIXELFORMATDESCRIPTOR,
 ) -> i32 {
     let original = unsafe { ZINK_WGL_CHOOSE_PIXEL_FORMAT.unwrap_unchecked() };
-    let force_r10 = color_decision().force_r10;
-    if !force_r10 || p_pfd.is_null() {
-        return unsafe { original(hdc, p_pfd) };
+    if let Some(overrided) = probe_swapchain().format {
+        match overrided {
+            ash::vk::Format::A2B10G10R10_UNORM_PACK32 => {
+                let pfd = r10_pixel_format_descriptor(unsafe { *p_pfd });
+                let index = unsafe { ZINK_WGL_CHOOSE_PIXEL_FORMAT.unwrap_unchecked()(hdc, &pfd) };
+                if index > 0 {
+                    info!("wglChoosePixelFormat forced R10G10B10A2 -> pixel format {index}");
+                    index
+                } else {
+                    unsafe { original(hdc, p_pfd) }
+                }
+            }
+            ash::vk::Format::R16G16B16A16_SFLOAT => {
+                let pfd = r16_pixel_format_descriptor(unsafe { *p_pfd });
+                let index = unsafe { ZINK_WGL_CHOOSE_PIXEL_FORMAT.unwrap_unchecked()(hdc, &pfd) };
+                if index > 0 {
+                    info!("wglChoosePixelFormat forced R16G16B16A16 -> pixel format {index}");
+                    index
+                } else {
+                    unsafe { original(hdc, p_pfd) }
+                }
+            }
+            _ => {
+                warn!("Zink wglChoosePixelFormat R16 force failed, falling back to original PFD");
+                unsafe { original(hdc, p_pfd) }
+            }
+        }
+    } else {
+        unsafe { original(hdc, p_pfd) }
     }
-
-    let pfd = r10_pixel_format_descriptor(unsafe { *p_pfd });
-    let index = unsafe { ZINK_WGL_CHOOSE_PIXEL_FORMAT.unwrap_unchecked()(hdc, &pfd) };
-    if index > 0 {
-        info!("wglChoosePixelFormat forced R10G10B10A2 -> pixel format {index}");
-        return index;
-    }
-    warn!("Zink wglChoosePixelFormat R10 force failed, falling back to original PFD");
-    unsafe { original(hdc, p_pfd) }
 }
 
 unsafe extern "system" fn zink_wgl_set_pixel_format(
@@ -615,24 +642,42 @@ unsafe extern "system" fn zink_wgl_set_pixel_format(
 ) -> BOOL {
     let original = unsafe { ZINK_WGL_SET_PIXEL_FORMAT.unwrap_unchecked() };
     let hwnd = unsafe { WindowFromDC(hdc) };
-    let force_r10 = color_decision().force_r10;
     info!(
-        "wglSetPixelFormat hwnd={:#x} format={format} force_r10={force_r10}",
+        "wglSetPixelFormat hwnd={:#x} format={format}",
         hwnd.0 as usize
     );
-    if !force_r10 || p_pfd.is_null() {
-        return unsafe { original(hdc, format, p_pfd) };
+    if let Some(overrided) = probe_swapchain().format {
+        match overrided {
+            ash::vk::Format::A2B10G10R10_UNORM_PACK32 => {
+                let pfd = r10_pixel_format_descriptor(unsafe { *p_pfd });
+                let zink = unsafe { ZINK_WGL_CHOOSE_PIXEL_FORMAT.unwrap_unchecked() };
+                let index = unsafe { zink(hdc, &pfd) };
+                if index > 0 {
+                    info!("wglSetPixelFormat forced R10G10B10A2 -> pixel format {index}");
+                    unsafe { original(hdc, index, &pfd) }
+                } else {
+                    unsafe { original(hdc, format, p_pfd) }
+                }
+            }
+            ash::vk::Format::R16G16B16A16_SFLOAT => {
+                let pfd = r16_pixel_format_descriptor(unsafe { *p_pfd });
+                let zink = unsafe { ZINK_WGL_CHOOSE_PIXEL_FORMAT.unwrap_unchecked() };
+                let index = unsafe { zink(hdc, &pfd) };
+                if index > 0 {
+                    info!("wglSetPixelFormat forced R16G16B16A16 -> pixel format {index}");
+                    unsafe { original(hdc, index, &pfd) }
+                } else {
+                    unsafe { original(hdc, format, p_pfd) }
+                }
+            }
+            _ => {
+                warn!("Zink wglChoosePixelFormat R16 force failed, falling back to original PFD");
+                unsafe { original(hdc, format, p_pfd) }
+            }
+        }
+    } else {
+        unsafe { original(hdc, format, p_pfd) }
     }
-
-    let pfd = r10_pixel_format_descriptor(unsafe { *p_pfd });
-    let zink = unsafe { ZINK_WGL_CHOOSE_PIXEL_FORMAT.unwrap_unchecked() };
-    let index = unsafe { zink(hdc, &pfd) };
-    if index > 0 {
-        info!("wglSetPixelFormat forced R10G10B10A2 -> pixel format {index}");
-        return unsafe { original(hdc, index, &pfd) };
-    }
-    warn!("Zink wglSetPixelFormat R10 force failed, falling back to original format");
-    unsafe { original(hdc, format, p_pfd) }
 }
 
 unsafe extern "system" fn zink_wgl_addr(p_name: PCSTR) -> FARPROC {

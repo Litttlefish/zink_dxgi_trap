@@ -2,23 +2,25 @@
 //! and asynchronous present through a shared D3D12 fence.
 
 use super::{DeviceRecord, STATE};
-use crate::metrics;
+use crate::{WINDOW_PROBE, metrics};
 use ash::vk::{
-    self, ExternalMemoryHandleTypeFlags, ExternalMemoryImageCreateInfo, Handle,
+    self, Extent2D, ExternalMemoryHandleTypeFlags, ExternalMemoryImageCreateInfo, Handle,
     ImportMemoryWin32HandleInfoKHR, MemoryDedicatedAllocateInfo, PFN_vkAllocateMemory,
     PFN_vkBindImageMemory, PFN_vkCreateImage, PFN_vkDestroyImage, PFN_vkFreeMemory,
     PFN_vkGetImageMemoryRequirements, PFN_vkGetMemoryWin32HandlePropertiesKHR,
     PFN_vkGetPhysicalDeviceMemoryProperties,
 };
+use log::*;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::CStr;
-use std::mem::{size_of, transmute_copy};
+use std::mem::{DropGuard, size_of, transmute_copy};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use windows::Win32::Foundation::{
-    CloseHandle, GENERIC_ALL, HANDLE, HWND, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GENERIC_ALL, HANDLE, HWND, LPARAM, LRESULT, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    WPARAM,
 };
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::{
@@ -37,9 +39,15 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIFactory4,
     IDXGIFactory5, IDXGISwapChain1, IDXGISwapChain3,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, RegisterClassW, WNDCLASSW,
+    WS_POPUP,
+};
 use windows::core::PCWSTR;
-use windows_core::Interface;
+use windows_core::Result as WinResult;
+use windows_core::{Interface, w};
 
 struct DxgiContext {
     factory: IDXGIFactory4,
@@ -49,9 +57,8 @@ struct DxgiContext {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SwapchainProbe {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) format: vk::Format,
+    pub(crate) dimension: Option<Extent2D>,
+    pub(crate) format: Option<vk::Format>,
 }
 
 fn dxgi_format_for_vk(format: vk::Format) -> Option<DXGI_FORMAT> {
@@ -59,7 +66,10 @@ fn dxgi_format_for_vk(format: vk::Format) -> Option<DXGI_FORMAT> {
         vk::Format::B8G8R8A8_UNORM => Some(DXGI_FORMAT_B8G8R8A8_UNORM),
         vk::Format::A2B10G10R10_UNORM_PACK32 => Some(DXGI_FORMAT_R10G10B10A2_UNORM),
         vk::Format::R16G16B16A16_SFLOAT => Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
-        _ => None,
+        _ => {
+            error!("unknown Vk color format");
+            None
+        }
     }
 }
 
@@ -68,39 +78,86 @@ fn vk_format_for_dxgi(format: DXGI_FORMAT) -> Option<vk::Format> {
         DXGI_FORMAT_B8G8R8A8_UNORM => Some(vk::Format::B8G8R8A8_UNORM),
         DXGI_FORMAT_R10G10B10A2_UNORM => Some(vk::Format::A2B10G10R10_UNORM_PACK32),
         DXGI_FORMAT_R16G16B16A16_FLOAT => Some(vk::Format::R16G16B16A16_SFLOAT),
-        _ => None,
+        _ => {
+            error!("unknown DXGI color format");
+            None
+        }
     }
 }
 
 /// Create a short-lived swapchain on the real HWND so Special K can apply its
 /// overrides before the layer asks Zink to commit to a WGL pixel format.
-pub(crate) fn probe_swapchain(
+
+unsafe extern "system" fn color_probe_wnd_proc(
     hwnd: HWND,
-    width: u32,
-    height: u32,
-) -> Result<SwapchainProbe, String> {
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+fn create_color_probe_window() -> WinResult<HWND> {
+    const PROBE_WIDTH: i32 = 854;
+    const PROBE_HEIGHT: i32 = 480;
+    unsafe {
+        let module =
+            GetModuleHandleW(None).inspect_err(|e| error!("GetModuleHandleW failed: {e}"))?;
+        let class_name = w!("ZinkDXGIProbe");
+        let window_class = WNDCLASSW {
+            style: Default::default(),
+            lpfnWndProc: Some(color_probe_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: module.into(),
+            hIcon: Default::default(),
+            hCursor: Default::default(),
+            hbrBackground: Default::default(),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: class_name,
+        };
+        _ = RegisterClassW(&window_class);
+        CreateWindowExW(
+            Default::default(),
+            class_name,
+            class_name,
+            WS_POPUP,
+            0,
+            0,
+            PROBE_WIDTH,
+            PROBE_HEIGHT,
+            Some(HWND_MESSAGE),
+            None,
+            Some(module.into()),
+            None,
+        )
+        .inspect_err(|e| error!("CreateWindowExW failed: {e}"))
+    }
+}
+
+fn prober(hwnd: HWND, width: u32, height: u32) -> WinResult<DXGI_SWAP_CHAIN_DESC1> {
     let width = width.max(1);
     let height = height.max(1);
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
-            .map_err(|error| format!("probe CreateDXGIFactory2 failed: {error}"))?;
+            .inspect_err(|e| error!("probe CreateDXGIFactory2 failed: {e}"))?;
         let adapter: IDXGIAdapter1 = factory
             .EnumAdapters1(0)
-            .map_err(|error| format!("probe EnumAdapters1 failed: {error}"))?;
+            .inspect_err(|e| error!("probe EnumAdapters1 failed: {e}"))?;
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)
-            .map_err(|error| format!("probe D3D12CreateDevice failed: {error}"))?;
-        let device =
-            device.ok_or_else(|| "probe D3D12CreateDevice returned no device".to_owned())?;
+            .inspect_err(|e| error!("probe D3D12CreateDevice failed: {e}"))?;
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             Priority: 0,
             Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
             NodeMask: 0,
         };
-        let queue: ID3D12CommandQueue = device
-            .CreateCommandQueue(&queue_desc)
-            .map_err(|error| format!("probe CreateCommandQueue failed: {error}"))?;
+        let queue: ID3D12CommandQueue =
+            device
+                .unwrap_unchecked()
+                .CreateCommandQueue(&queue_desc)
+                .inspect_err(|e| error!("probe CreateCommandQueue failed: {e}"))?;
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
             Height: height,
@@ -117,22 +174,33 @@ pub(crate) fn probe_swapchain(
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
             Flags: (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
                 | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
-                .0 as u32,
+                .0 as _,
         };
         let swapchain: IDXGISwapChain1 = factory
             .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
-            .map_err(|error| format!("probe CreateSwapChainForHwnd failed: {error}"))?;
-        let actual = swapchain
+            .inspect_err(|e| error!("probe CreateSwapChainForHwnd failed: {e}"))?;
+        swapchain
             .GetDesc1()
-            .map_err(|error| format!("probe GetDesc1 failed: {error}"))?;
-        let format = vk_format_for_dxgi(actual.Format)
-            .ok_or_else(|| format!("probe returned unsupported DXGI format {:?}", actual.Format))?;
-        Ok(SwapchainProbe {
-            width: actual.Width,
-            height: actual.Height,
-            format,
-        })
+            .inspect_err(|e| error!("probe GetDesc1 failed: {e}"))
     }
+}
+
+pub(crate) fn probe_swapchain() -> SwapchainProbe {
+    *WINDOW_PROBE.get_or_init(|| {
+        let hwnd = DropGuard::new(create_color_probe_window().unwrap(), |h| unsafe {
+            _ = DestroyWindow(h)
+        });
+        let result = prober(*hwnd, 114, 514).unwrap();
+        SwapchainProbe {
+            dimension: (result.Width != 114 || result.Height != 514).then_some(Extent2D {
+                width: result.Width,
+                height: result.Height,
+            }),
+            format: (result.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
+                .then_some(vk_format_for_dxgi(result.Format))
+                .flatten(),
+        }
+    })
 }
 
 static CONTEXTS: OnceLock<Mutex<HashMap<u64, Arc<DxgiContext>>>> = OnceLock::new();
