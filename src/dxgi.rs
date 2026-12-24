@@ -38,10 +38,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
     DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
-    DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
-    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIFactory4, IDXGIFactory5, IDXGISwapChain1,
-    IDXGISwapChain3,
+    DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIFactory4,
+    IDXGIFactory5, IDXGISwapChain1, IDXGISwapChain3,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
@@ -194,7 +194,7 @@ fn prober(width: u32, height: u32) -> WinResult<DXGI_SWAP_CHAIN_DESC1> {
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
             Flags: (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
-                | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
+                | DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH)
                 .0 as _,
         };
         let swapchain: IDXGISwapChain1 = factory
@@ -735,7 +735,8 @@ pub(super) fn create_swapchain(
         .ok_or_else(|| format!("unsupported swapchain format: {format:?}"))?;
 
     let tearing = tearing_supported();
-    let mut flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    let mut flags =
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
     let (sync_interval, present_flags) = match present_mode {
         vk::PresentModeKHR::FIFO => (1, DXGI_PRESENT(0)),
         vk::PresentModeKHR::IMMEDIATE if tearing => {
