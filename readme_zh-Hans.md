@@ -6,6 +6,14 @@
 
 这个项目不是 Khronos Vulkan layer，也不包含 DLL 注入器。它依赖外部启动器按特定顺序加载，并只实现了当前 Zink 路径用到的 WSI 子集。
 
+## 项目状态
+
+本项目定位为兴趣和研究性质的实验实现。当前核心功能已基本完成，开发暂缓，后续更新不作保证。
+
+在 Minecraft 1.8.9 的实测中，解除帧率限制后，NVIDIA 原生 DXGI 交换链路径以及 Special K 新增的 D3D12 Vulkan→DXGI 交换链支持，性能都略高于本模块。本模块的价值主要在于 Special K 会直接改写底层交换链格式的情况，例如 `Force10bpcSDR`：SK 的原生 D3D12/Vulkan 路径没有对应的像素格式适配，开启这类覆盖会出现颜色异常。若不需要这种格式适配，优先使用 SK 自带的 D3D12 Vulkan 交换链支持即可。
+
+这里也记录了实验结论：曾尝试把 relay 的 timeline signal 追加进应用的 `vkQueueSubmit`，让 D3D12 直接等待应用队列的完成。该方案在补齐 present semaphore 消费后，性能仍低于私有 relay 队列，并出现周期性低帧，因此没有保留在默认实现中。
+
 ## 目的
 
 在 Windows 上，Mesa Zink 默认通过 Vulkan WSI 呈现 `opengl32.dll` 的帧。Special K 在 DXGI 层钩住创建交换链和 Present 的调用，因此这条原生 Vulkan 路径上，SK 的交换链包装与 HDR 覆盖通常看不到 Zink 的输出。
@@ -89,7 +97,7 @@ relay 优先使用 `vkCreateDevice` 时额外创建的私有队列。创建前�
 
 私有 relay 启用时，应用自己的 `vkQueueSubmit` 和 `vkQueueSubmit2` 不再获取层内 `queue_lock`，Vulkan 对应用队列的外部同步要求仍由应用负责；共享队列回退时仍保留原来的队列锁。私有 relay 的 acquire signal、present timeline 和 idle 等待只由 `RELAY` 的独占 `Mutex` 串行，不再为私有队列取额外的每队列锁；共享队列回退时才按 `queue_lock` 再 `RELAY` 的顺序取锁。
 
-`vkQueueSubmit` 的包装还会识别 acquire 使用的虚拟 semaphore。这类 semaphore 的 CPU 就绪状态已经由 DXGI waitable 保证，提交时会把对应的 wait 从应用的 wait 列表中过滤掉，避免每帧为它发一次空的 Vulkan signal 提交。虚拟 semaphore 表有 8 个槽；带独立 fence 或不适合虚拟化的 acquire，以及虚拟表已满时，会退回真实的 relay signal。过滤后的 `SubmitInfo` 在常见负载下（最多 4 个 submit、每个最多 8 个 wait semaphore）使用栈数组构造，超过容量才退回 `Vec` 分配。
+代码中保留了 acquire 虚拟 semaphore 的实验路径，由 `VIRTUAL_ACQUIRE_ENABLED` 控制；当前默认值是 `false`，即 acquire semaphore 都通过 relay 真实 signal，应用的 wait 列表不作虚拟过滤。开启该开关后，CPU 就绪状态由 DXGI waitable 保证的 acquire semaphore 会被标记，并在应用 `vkQueueSubmit` 时从 wait 列表过滤掉；虚拟表有 8 个槽，带独立 fence、不适合虚拟化或表已满时会退回真实的 relay signal。过滤后的 `SubmitInfo` 在常见负载下（最多 4 个 submit、每个最多 8 个 wait semaphore）使用栈数组构造，超过容量才退回 `Vec` 分配。
 
 `oldSwapchain` 重建时，层等待 relay 空闲并销毁旧 DXGI 交换链，然后把旧 Vulkan 句柄放进 `retired_swapchains`。此后对这个句柄的 acquire/present 返回 `OUT_OF_DATE`，直到 `vkDestroySwapchainKHR` 清理。
 
@@ -167,7 +175,7 @@ SK 的 10bpc SDR 覆盖可以通过 `[Display.Output] Force10bpcSDR=true` 打开
 正常启动时先确认以下日志：
 
 ```text
-effective min_image_count=2, max_frame_latency=1, profile=false
+effective min_image_count=2, max_frame_latency=1, profile=false, virtual_acquire=false
 ```
 
 随后应该看到 Zink 的设备、队列和 WSI 日志。真实交换链创建时会输出 `vkCreateSwapchainKHR` 的格式、颜色空间、范围、模式以及物理尺寸；创建成功后输出 `vkCreateSwapchainKHR created swapchain=...`。如果 SK 把像素格式改成 R10 或 R16F，WGL 入口会输出 `wglChoosePixelFormat forced ...` 和 `wglSetPixelFormat forced ...`。
@@ -187,7 +195,7 @@ effective min_image_count=2, max_frame_latency=1, profile=false
 - 探测通过一个进程级临时窗口进行一次。SK 的格式、HDR 和尺寸覆盖如果在进程运行期间改变，层不会重新探测。
 - 当前 `surfaceFormats` 虽已列出 R16F，但所有格式都使用 `SRGB_NONLINEAR`，没有从 DXGI 探测和传递 scRGB/HDR10 等颜色空间。R16F 的 WGL 与 DXGI 映射存在，完整的 16 位 HDR 输出尚未验证。
 - 只支持 `FIFO` 和 `IMMEDIATE`；`MAILBOX` 已因 DXGI flip model 无法可靠实现其旧帧丢弃语义而移除。`IMMEDIATE` 依赖 DXGI tearing 支持。
-- `vkQueueSubmit2` 的包装没有过滤虚拟 acquire semaphore；当前 Zink 主要使用 `vkQueueSubmit`，如果以后改走提交 2 路径，需要重新检查 acquire 等待。
+- `vkQueueSubmit2` 的包装没有过滤虚拟 acquire semaphore；当前默认关闭 `VIRTUAL_ACQUIRE_ENABLED`，因此不受影响。如果以后重新开启虚拟路径并把 Zink 改走提交 2，需要重新检查 acquire 等待。
 - 私有 relay 队列依赖 `vkCreateDevice` 的队列 create info 改写和驱动支持；扩展后的创建失败、family 没有空位或取不到私有队列时，会退回共享 graphics queue 并保留 `queue_lock`。长时间卡顿应先通过 `profile` 查看等待阶段，并核对日志里的 `vkCreateDevice: private relay queue` 或 `relay queue fallback` 行。
 
 ## 目录结构

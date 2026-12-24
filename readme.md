@@ -6,6 +6,14 @@ English | [中文](./readme_zh-Hans.md)
 
 This project is not a Khronos Vulkan layer, nor does it include a DLL injector. It relies on an external launcher to load it in a specific order, and only implements the subset of WSI used by the current Zink path.
 
+## Project Status
+
+This is a hobby and research implementation. The core functionality is largely complete, but development is currently on hold and future updates are not guaranteed.
+
+In Minecraft 1.8.9 testing, with the frame rate uncapped, NVIDIA's native DXGI swapchain path and Special K's new D3D12 Vulkan→DXGI swapchain support were slightly faster than this module. The main remaining value of this module is for overlays that directly rewrite the underlying swapchain format, such as Special K's `Force10bpcSDR`: SK's native D3D12/Vulkan path does not adapt the pixel format for these overrides and shows color corruption. When that format adaptation is not needed, prefer SK's built-in D3D12 Vulkan swapchain support.
+
+One experiment is recorded here as well: the relay's timeline signal was appended to the application's `vkQueueSubmit` so D3D12 could wait directly for the application queue. Even after adding the required present-semaphore consumption, this was still slower than the private relay queue and produced periodic low-frame-rate periods, so it is not part of the default implementation.
+
 ## Purpose
 
 On Windows, Mesa Zink presents frames from `opengl32.dll` through the native Vulkan WSI by default. Special K hooks swapchain creation and Present calls at the DXGI layer, so on this native Vulkan path, SK's swapchain wrapping and HDR overrides typically cannot see Zink's output.
@@ -89,7 +97,7 @@ The relay prefers a private queue added while `vkCreateDevice` is called. Before
 
 With a private relay queue active, the layer's `vkQueueSubmit` and `vkQueueSubmit2` wrappers no longer take `queue_lock` for the application's own queues; the application remains responsible for Vulkan's external synchronization of its queues. The shared-queue fallback keeps the original queue lock. Private relay acquire signals, present timelines, and idle waits are serialized only by the exclusive `RELAY` mutex and do not take an extra per-queue lock; the shared-queue fallback takes `queue_lock` before `RELAY`.
 
-The `vkQueueSubmit` wrapper also recognizes virtual semaphores used by acquire. The CPU-side readiness of such semaphores is already guaranteed by the DXGI waitable, so during submission the corresponding wait is filtered out of the application's wait list, avoiding an empty Vulkan signal submission per frame for it. The virtual semaphore table has 8 slots; acquires with independent fences or otherwise unsuitable for virtualization, or acquires when the table is full, fall back to real relay signals. For common calls (up to 4 submits and up to 8 wait semaphores per submit), the filtered `SubmitInfo` array is built in stack arrays; larger calls fall back to `Vec` allocations.
+The virtual acquire-semaphore path is retained as an experiment controlled by `VIRTUAL_ACQUIRE_ENABLED`, which currently defaults to `false`: every acquire semaphore is signaled through the relay and the application's wait lists are not filtered. When enabled, acquire semaphores whose CPU readiness is guaranteed by the DXGI waitable are marked and filtered out of application `vkQueueSubmit` wait lists; the virtual table has 8 slots, and acquires with independent fences, unsuitable semaphores, or a full table fall back to real relay signals. For common calls (up to 4 submits and up to 8 wait semaphores per submit), the filtered `SubmitInfo` array is built in stack arrays; larger calls fall back to `Vec` allocations.
 
 When rebuilding with `oldSwapchain`, the layer waits for the relay to go idle and destroys the old DXGI swapchain, then places the old Vulkan handle into  `retired_swapchains`. Subsequent acquire/present on that handle returns `OUT_OF_DATE` until `vkDestroySwapchainKHR` cleans it up.
 
@@ -167,7 +175,7 @@ Older Minecraft versions may destroy and recreate the window and GL context when
 On a normal startup, first confirm the following log line:
 
 ```text
-effective min_image_count=2, max_frame_latency=1, profile=false
+effective min_image_count=2, max_frame_latency=1, profile=false, virtual_acquire=false
 ```
 
 You should then see Zink's device, queue, and WSI logs. When the real swapchain is created, the format, color space, range, mode, and physical dimensions of `vkCreateSwapchainKHR` are logged; on success, `vkCreateSwapchainKHR created swapchain=...`is output. If SK changes the pixel format to R10 or R16F, the WGL entry points output `wglChoosePixelFormat forced ...` and `wglSetPixelFormat forced ...`.
@@ -187,7 +195,7 @@ Common failure messages:
 - Probing is performed once per process via a temporary window. If SK's format, HDR, or size overrides change during process runtime, the layer does not re-probe.
 - `surfaceFormats` now lists R16F, but all formats use `SRGB_NONLINEAR`; scRGB/HDR10 and other HDR color spaces are not probed from or forwarded to DXGI. The R16F WGL and DXGI mapping exists, but full 16-bit HDR output has not been verified.
 - Only `FIFO` and `IMMEDIATE` are supported. `MAILBOX` was removed because the DXGI flip model cannot reliably implement its old-frame discard semantics. `IMMEDIATE` depends on DXGI tearing support.
-- `vkQueueSubmit2` wrapper does not filter virtual acquire semaphores; Zink currently mainly uses `vkQueueSubmit`, and if it switches to the submit2 path in the future, acquire waits need to be re-examined.
+- The `vkQueueSubmit2` wrapper does not filter virtual acquire semaphores. This does not affect the current default because `VIRTUAL_ACQUIRE_ENABLED` is off. If the virtual path is re-enabled and Zink moves to submit2, acquire waits will need to be re-examined.
 - A private relay queue depends on rewriting the `vkCreateDevice` queue create info and on driver support. If the modified creation fails, no family has spare capacity, or the private queue cannot be retrieved, the layer falls back to the shared graphics queue and keeps `queue_lock`. For long stalls, check the wait stages via `profile` and look for `vkCreateDevice: private relay queue` or `relay queue fallback` in the log.
 
 ## Structure
