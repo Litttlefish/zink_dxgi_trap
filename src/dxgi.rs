@@ -49,7 +49,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_POPUP,
 };
 use windows::core::PCWSTR;
-use windows_core::Result as WinResult;
+use windows_core::{Free, Result as WinResult};
 use windows_core::{Interface, w};
 
 struct DxgiContext {
@@ -207,9 +207,13 @@ fn prober(hwnd: HWND, width: u32, height: u32) -> WinResult<DXGI_SWAP_CHAIN_DESC
 
 pub(crate) fn probe_swapchain() -> SwapchainProbe {
     *WINDOW_PROBE.get_or_init(|| {
-        let hwnd = DropGuard::new(create_color_probe_window().unwrap(), |h| unsafe {
-            _ = DestroyWindow(h)
-        });
+        let Ok(hwnd) = create_color_probe_window() else {
+            return SwapchainProbe {
+                dimension: None,
+                format: None,
+            };
+        };
+        let hwnd = DropGuard::new(hwnd, |h| unsafe { _ = DestroyWindow(h) });
         let result = prober(*hwnd, 114, 514).unwrap();
         SwapchainProbe {
             dimension: (result.Width != 114 || result.Height != 514).then_some(Extent2D {
@@ -315,7 +319,7 @@ impl Drop for BackendSwapchain {
     fn drop(&mut self) {
         if self.waitable != 0 {
             unsafe {
-                let _ = CloseHandle(HANDLE(self.waitable as *mut core::ffi::c_void));
+                HANDLE(self.waitable as *mut _).free();
             }
         }
         unsafe {
@@ -323,7 +327,7 @@ impl Drop for BackendSwapchain {
                 (self.destroy_semaphore)(self.vk_device, self.ready_semaphore, ptr::null());
             }
             if self.ready_fence_handle != 0 {
-                let _ = CloseHandle(HANDLE(self.ready_fence_handle as *mut core::ffi::c_void));
+                HANDLE(self.ready_fence_handle as *mut _).free();
             }
         }
     }
@@ -333,15 +337,11 @@ pub(super) fn wait_for_available(backend: &BackendSwapchain, timeout_ns: u64) ->
     let timeout_ms = if timeout_ns == u64::MAX {
         INFINITE
     } else {
-        ((timeout_ns.saturating_add(999_999)) / 1_000_000).min((INFINITE - 1) as u64) as u32
+        timeout_ns.div_ceil(1_000_000).min((INFINITE - 1) as u64) as u32
     };
     let wait_started = metrics::start();
-    let wait_result = unsafe {
-        WaitForSingleObject(
-            HANDLE(backend.waitable as *mut core::ffi::c_void),
-            timeout_ms,
-        )
-    };
+    let wait_result =
+        unsafe { WaitForSingleObject(HANDLE(backend.waitable as *mut _), timeout_ms) };
     metrics::add_acquire_wait(wait_started);
     if wait_result == WAIT_TIMEOUT {
         return Err(if timeout_ns == 0 {

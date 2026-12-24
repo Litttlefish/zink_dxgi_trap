@@ -278,7 +278,7 @@ impl Relay {
 
     /// Acquire 只要求输出 semaphore/fence，不等待任何 GPU semaphore，因此可以用空提交异步发出。
     unsafe fn submit_signal_only(
-        &mut self,
+        &self,
         signal: Option<vk::Semaphore>,
         fence: Option<vk::Fence>,
     ) -> Result<(), String> {
