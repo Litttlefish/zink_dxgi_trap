@@ -45,17 +45,16 @@ Mesa Zink
 
 ### 呈现模式
 
-`vkGetPhysicalDeviceSurfacePresentModesKHR` 报告 `FIFO`、`MAILBOX`，以及在 DXGI tearing 可用时的 `IMMEDIATE`。到 DXGI 的映射如下：
+`vkGetPhysicalDeviceSurfacePresentModesKHR` 报告 `FIFO`，以及在 DXGI tearing 可用时的 `IMMEDIATE`。到 DXGI 的映射如下：
 
 | Vulkan 模式 | DXGI 行为 |
 | --- | --- |
 | `FIFO` | `Present(1, 0)` |
-| `MAILBOX` | `Present(0, 0)`，不设置 tearing |
 | `IMMEDIATE` | `Present(0, DXGI_PRESENT_ALLOW_TEARING)`，创建交换链时带 `ALLOW_TEARING` |
 
-这里的 `MAILBOX` 只是近似，不保证旧帧被丢弃。它仍受 DXGI backbuffer 数量和最大帧延迟限制。`FIFO_RELAXED` 和 `FIFO_LATEST_READY` 没有实现。
+`MAILBOX` 已经移除。DXGI flip model 无法保证 Vulkan `MAILBOX` 要求的旧帧丢弃语义，原先的 `Present(0, 0)` 只能做到近似，因此不再报告该模式。`FIFO_RELAXED` 和 `FIFO_LATEST_READY` 也没有实现。
 
-也可以使用 Mesa 的环境变量 `MESA_VK_WSI_PRESENT_MODE` 改写请求的呈现模式（如果有适配补丁的话）。当前层支持的取值是 `fifo`、`mailbox`、`immediate`；其他取值会被拒绝并回退到原来的请求。
+也可以使用 Mesa 的环境变量 `MESA_VK_WSI_PRESENT_MODE` 改写请求的呈现模式（如果有适配补丁的话）。当前层支持的取值是 `fifo`、`immediate`；其他取值会在 WSI 的模式检查中被拒绝，若最终仍请求 `MAILBOX`，交换链创建会返回不支持的错误。
 
 ### Special K 的格式与分辨率覆盖
 
@@ -90,7 +89,7 @@ relay 优先使用 `vkCreateDevice` 时额外创建的私有队列。创建前�
 
 私有 relay 启用时，应用自己的 `vkQueueSubmit` 和 `vkQueueSubmit2` 不再获取层内 `queue_lock`，Vulkan 对应用队列的外部同步要求仍由应用负责；共享队列回退时仍保留原来的队列锁。私有 relay 的 acquire signal、present timeline 和 idle 等待只由 `RELAY` 的独占 `Mutex` 串行，不再为私有队列取额外的每队列锁；共享队列回退时才按 `queue_lock` 再 `RELAY` 的顺序取锁。
 
-`vkQueueSubmit` 的包装还会识别 acquire 使用的虚拟 semaphore。这类 semaphore 的 CPU 就绪状态已经由 DXGI waitable 保证，提交时会把对应的 wait 从应用的 wait 列表中过滤掉，避免每帧为它发一次空的 Vulkan signal 提交。虚拟 semaphore 表有 64 个槽；带独立 fence 或不适合虚拟化的 acquire 会退回真实的 relay signal。过滤后的 `SubmitInfo` 在常见负载下（最多 4 个 submit、每个最多 8 个 wait semaphore）使用栈数组构造，超过容量才退回 `Vec` 分配。
+`vkQueueSubmit` 的包装还会识别 acquire 使用的虚拟 semaphore。这类 semaphore 的 CPU 就绪状态已经由 DXGI waitable 保证，提交时会把对应的 wait 从应用的 wait 列表中过滤掉，避免每帧为它发一次空的 Vulkan signal 提交。虚拟 semaphore 表有 8 个槽；带独立 fence 或不适合虚拟化的 acquire，以及虚拟表已满时，会退回真实的 relay signal。过滤后的 `SubmitInfo` 在常见负载下（最多 4 个 submit、每个最多 8 个 wait semaphore）使用栈数组构造，超过容量才退回 `Vec` 分配。
 
 `oldSwapchain` 重建时，层等待 relay 空闲并销毁旧 DXGI 交换链，然后把旧 Vulkan 句柄放进 `retired_swapchains`。此后对这个句柄的 acquire/present 返回 `OUT_OF_DATE`，直到 `vkDestroySwapchainKHR` 清理。
 
@@ -187,7 +186,7 @@ effective min_image_count=2, max_frame_latency=1, profile=false
 - 一次 `vkQueuePresentKHR` 只支持一个交换链；relay 是进程级单实例，优先使用第一条有私有队列的 `VkDevice` 记录。多表面、多窗口、多设备并发场景没有完整支持。
 - 探测通过一个进程级临时窗口进行一次。SK 的格式、HDR 和尺寸覆盖如果在进程运行期间改变，层不会重新探测。
 - 当前 `surfaceFormats` 虽已列出 R16F，但所有格式都使用 `SRGB_NONLINEAR`，没有从 DXGI 探测和传递 scRGB/HDR10 等颜色空间。R16F 的 WGL 与 DXGI 映射存在，完整的 16 位 HDR 输出尚未验证。
-- `MAILBOX` 是 `Present(0, 0)` 的近似实现，不遵循 Vulkan MAILBOX 的严格旧帧丢弃语义。`IMMEDIATE` 依赖 DXGI tearing 支持。
+- 只支持 `FIFO` 和 `IMMEDIATE`；`MAILBOX` 已因 DXGI flip model 无法可靠实现其旧帧丢弃语义而移除。`IMMEDIATE` 依赖 DXGI tearing 支持。
 - `vkQueueSubmit2` 的包装没有过滤虚拟 acquire semaphore；当前 Zink 主要使用 `vkQueueSubmit`，如果以后改走提交 2 路径，需要重新检查 acquire 等待。
 - 私有 relay 队列依赖 `vkCreateDevice` 的队列 create info 改写和驱动支持；扩展后的创建失败、family 没有空位或取不到私有队列时，会退回共享 graphics queue 并保留 `queue_lock`。长时间卡顿应先通过 `profile` 查看等待阶段，并核对日志里的 `vkCreateDevice: private relay queue` 或 `relay queue fallback` 行。
 

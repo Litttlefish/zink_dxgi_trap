@@ -45,17 +45,16 @@ After swapchain creation, `GetDesc1` is used again to check the actual format, d
 
 ### Present Modes
 
-`vkGetPhysicalDeviceSurfacePresentModesKHR` reports `FIFO`, `MAILBOX`, and, when DXGI tearing is available, `IMMEDIATE`. The mapping to DXGI is as follows:
+`vkGetPhysicalDeviceSurfacePresentModesKHR` reports `FIFO` and, when DXGI tearing is available, `IMMEDIATE`. The mapping to DXGI is as follows:
 
 | Vulkan Mode | DXGI Behavior |
 | --- | --- |
 | `FIFO` | `Present(1, 0)` |
-| `MAILBOX` | `Present(0, 0)`, without tearing |
 | `IMMEDIATE` | `Present(0, DXGI_PRESENT_ALLOW_TEARING)`, with `ALLOW_TEARING` at swapchain creation |
 
-`MAILBOX` here is only an approximation and does not guarantee that old frames are discarded. It is still bounded by the DXGI backbuffer count and maximum frame latency. `FIFO_RELAXED` and `FIFO_LATEST_READY` are not implemented.
+`MAILBOX` has been removed. The DXGI flip model cannot guarantee the old-frame discard semantics required by Vulkan `MAILBOX`; the former `Present(0, 0)` mapping was only an approximation, so the mode is no longer reported. `FIFO_RELAXED` and `FIFO_LATEST_READY` are not implemented either.
 
-Mesa's environment variable `MESA_VK_WSI_PRESENT_MODE` can also be used to override the requested present mode (if a suitable patch is applied). The currently supported values are `fifo`, `mailbox`, and `immediate`; other values are rejected and fall back to the original request.
+Mesa's environment variable `MESA_VK_WSI_PRESENT_MODE` can also be used to override the requested present mode (if a suitable patch is applied). The currently supported values are `fifo` and `immediate`; other values are rejected by the WSI mode check, and if `MAILBOX` is still requested, swapchain creation returns an unsupported-mode error.
 
 ### Special K Format and Resolution Overrides
 
@@ -90,7 +89,7 @@ The relay prefers a private queue added while `vkCreateDevice` is called. Before
 
 With a private relay queue active, the layer's `vkQueueSubmit` and `vkQueueSubmit2` wrappers no longer take `queue_lock` for the application's own queues; the application remains responsible for Vulkan's external synchronization of its queues. The shared-queue fallback keeps the original queue lock. Private relay acquire signals, present timelines, and idle waits are serialized only by the exclusive `RELAY` mutex and do not take an extra per-queue lock; the shared-queue fallback takes `queue_lock` before `RELAY`.
 
-The `vkQueueSubmit` wrapper also recognizes virtual semaphores used by acquire. The CPU-side readiness of such semaphores is already guaranteed by the DXGI waitable, so during submission the corresponding wait is filtered out of the application's wait list, avoiding an empty Vulkan signal submission per frame for it. The virtual semaphore table has 64 slots; acquires with independent fences or otherwise unsuitable for virtualization fall back to real relay signals. For common calls (up to 4 submits and up to 8 wait semaphores per submit), the filtered `SubmitInfo` array is built in stack arrays; larger calls fall back to `Vec` allocations.
+The `vkQueueSubmit` wrapper also recognizes virtual semaphores used by acquire. The CPU-side readiness of such semaphores is already guaranteed by the DXGI waitable, so during submission the corresponding wait is filtered out of the application's wait list, avoiding an empty Vulkan signal submission per frame for it. The virtual semaphore table has 8 slots; acquires with independent fences or otherwise unsuitable for virtualization, or acquires when the table is full, fall back to real relay signals. For common calls (up to 4 submits and up to 8 wait semaphores per submit), the filtered `SubmitInfo` array is built in stack arrays; larger calls fall back to `Vec` allocations.
 
 When rebuilding with `oldSwapchain`, the layer waits for the relay to go idle and destroys the old DXGI swapchain, then places the old Vulkan handle into  `retired_swapchains`. Subsequent acquire/present on that handle returns `OUT_OF_DATE` until `vkDestroySwapchainKHR` cleans it up.
 
@@ -187,7 +186,7 @@ Common failure messages:
 - A single `vkQueuePresentKHR` supports only one swapchain. The relay is a process-wide singleton and uses the first `VkDevice` record with a private relay queue. Multi-surface, multi-window, and multi-device concurrent scenarios are not fully supported.
 - Probing is performed once per process via a temporary window. If SK's format, HDR, or size overrides change during process runtime, the layer does not re-probe.
 - `surfaceFormats` now lists R16F, but all formats use `SRGB_NONLINEAR`; scRGB/HDR10 and other HDR color spaces are not probed from or forwarded to DXGI. The R16F WGL and DXGI mapping exists, but full 16-bit HDR output has not been verified.
-- `MAILBOX` is an approximation using `Present(0, 0)` and does not follow Vulkan MAILBOX's strict old-frame discard semantics. `IMMEDIATE` depends on DXGI tearing support.
+- Only `FIFO` and `IMMEDIATE` are supported. `MAILBOX` was removed because the DXGI flip model cannot reliably implement its old-frame discard semantics. `IMMEDIATE` depends on DXGI tearing support.
 - `vkQueueSubmit2` wrapper does not filter virtual acquire semaphores; Zink currently mainly uses `vkQueueSubmit`, and if it switches to the submit2 path in the future, acquire waits need to be re-examined.
 - A private relay queue depends on rewriting the `vkCreateDevice` queue create info and on driver support. If the modified creation fails, no family has spare capacity, or the private queue cannot be retrieved, the layer falls back to the shared graphics queue and keeps `queue_lock`. For long stalls, check the wait stages via `profile` and look for `vkCreateDevice: private relay queue` or `relay queue fallback` in the log.
 

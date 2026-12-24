@@ -54,9 +54,9 @@ fn queue_lock(queue: Queue) -> &'static Mutex<()> {
         .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
 }
 
-const VIRTUAL_SEMAPHORE_SLOTS: usize = 64;
-static VIRTUAL_ACQUIRE: LazyLock<[CachePadded<AtomicU64>; VIRTUAL_SEMAPHORE_SLOTS]> =
-    LazyLock::new(|| std::array::from_fn(|_| CachePadded::from(AtomicU64::default())));
+const VIRTUAL_SEMAPHORE_SLOTS: usize = 8;
+static VIRTUAL_ACQUIRE: LazyLock<CachePadded<[AtomicU64; VIRTUAL_SEMAPHORE_SLOTS]>> =
+    LazyLock::new(|| CachePadded::from(std::array::from_fn(|_| AtomicU64::default())));
 
 /// Mark an acquire semaphore already available through the CPU waitable.
 fn virtual_acquire_mark(semaphore: vk::Semaphore) -> bool {
@@ -68,7 +68,7 @@ fn virtual_acquire_mark(semaphore: vk::Semaphore) -> bool {
     if table.iter().any(|slot| slot.load(Ordering::Acquire) == raw) {
         return true;
     }
-    for slot in table {
+    for slot in table.iter() {
         if slot
             .compare_exchange(0, raw, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
@@ -357,6 +357,14 @@ unsafe fn relay_acquire_signal(
     if signal.is_none() && fence.is_none() {
         return Ok(());
     }
+    if PRIVATE_RELAY_ACTIVE.load(Ordering::Acquire) {
+        let mut relay = RELAY.get_or_init(|| Mutex::new(None)).lock();
+        if let Some(relay) = relay.as_mut()
+            && relay.private
+        {
+            return unsafe { relay.submit_signal_only(signal, fence) };
+        }
+    }
     let (record, queue_record, private) = relay_records()?;
     let _queue_guard = if private {
         None
@@ -376,6 +384,14 @@ unsafe fn relay_present_timeline(
     timeline: vk::Semaphore,
     value: u64,
 ) -> Result<(), String> {
+    if PRIVATE_RELAY_ACTIVE.load(Ordering::Acquire) {
+        let mut relay = RELAY.get_or_init(|| Mutex::new(None)).lock();
+        if let Some(relay) = relay.as_mut()
+            && relay.private
+        {
+            return unsafe { relay.submit_timeline(wait_semaphores, timeline, value) };
+        }
+    }
     let (record, queue_record, private) = relay_records()?;
     let _queue_guard = if private {
         None
@@ -1093,12 +1109,8 @@ unsafe extern "system" fn surface_present_modes(
     if p_count.is_null() {
         return VkResult::ERROR_INITIALIZATION_FAILED;
     }
-    let available = [
-        PresentModeKHR::FIFO,
-        PresentModeKHR::MAILBOX,
-        PresentModeKHR::IMMEDIATE,
-    ];
-    let count = if dxgi::tearing_supported() { 3 } else { 2 };
+    let available = [PresentModeKHR::FIFO, PresentModeKHR::IMMEDIATE];
+    let count = if dxgi::tearing_supported() { 2 } else { 1 };
     let available = &available[..count];
     debug!(
         "vkGetPhysicalDeviceSurfacePresentModesKHR surface={:#x} modes={available:?}",

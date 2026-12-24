@@ -375,12 +375,11 @@ pub(super) fn present(
     image_index: u32,
     ready_value: u64,
 ) -> Result<(), String> {
-    let current = unsafe { backend.swapchain.GetCurrentBackBufferIndex() };
-    if current != image_index {
-        return Err(format!(
-            "Present image {image_index} is not the current DXGI backbuffer {current}"
-        ));
-    }
+    debug_assert_eq!(
+        unsafe { backend.swapchain.GetCurrentBackBufferIndex() },
+        image_index,
+        "Present image index does not match the current DXGI backbuffer"
+    );
     let wait_call_started = metrics::start();
     let wait_result = unsafe { backend.d3d_queue.Wait(&backend.ready_fence, ready_value) };
     metrics::add_d3d12_wait(wait_call_started);
@@ -739,9 +738,6 @@ pub(super) fn create_swapchain(
     let mut flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     let (sync_interval, present_flags) = match present_mode {
         vk::PresentModeKHR::FIFO => (1, DXGI_PRESENT(0)),
-        // Approximate Vulkan MAILBOX with an unthrottled flip-model Present
-        // that does not enable tearing.
-        vk::PresentModeKHR::MAILBOX => (0, DXGI_PRESENT(0)),
         vk::PresentModeKHR::IMMEDIATE if tearing => {
             flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
             (0, DXGI_PRESENT_ALLOW_TEARING)
