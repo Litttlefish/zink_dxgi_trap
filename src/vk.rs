@@ -1093,11 +1093,14 @@ unsafe extern "system" fn surface_present_modes(
     if p_count.is_null() {
         return VkResult::ERROR_INITIALIZATION_FAILED;
     }
-    let mut available = vec![PresentModeKHR::FIFO, PresentModeKHR::MAILBOX];
-    if dxgi::tearing_supported() {
-        available.push(PresentModeKHR::IMMEDIATE);
-    }
-    info!(
+    let available = [
+        PresentModeKHR::FIFO,
+        PresentModeKHR::MAILBOX,
+        PresentModeKHR::IMMEDIATE,
+    ];
+    let count = if dxgi::tearing_supported() { 3 } else { 2 };
+    let available = &available[..count];
+    debug!(
         "vkGetPhysicalDeviceSurfacePresentModesKHR surface={:#x} modes={available:?}",
         surface.as_raw()
     );
@@ -1445,6 +1448,7 @@ unsafe extern "system" fn queue_present(
         if !info.p_results.is_null() {
             unsafe { *info.p_results = VkResult::ERROR_INITIALIZATION_FAILED };
         }
+        backend.acquired.store(u32::MAX, Ordering::Release);
         return VkResult::ERROR_INITIALIZATION_FAILED;
     }
 

@@ -36,11 +36,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-    DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIFactory4,
-    IDXGIFactory5, IDXGISwapChain1, IDXGISwapChain3,
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
+    DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIFactory4, IDXGIFactory5, IDXGISwapChain1,
+    IDXGISwapChain3,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
@@ -58,7 +59,7 @@ struct DxgiContext {
     queue: ID3D12CommandQueue,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SwapchainProbe {
     pub(crate) dimension: Option<Extent2D>,
     pub(crate) format: Option<vk::Format>,
@@ -137,10 +138,11 @@ fn create_color_probe_window() -> WinResult<HWND> {
     }
 }
 
-fn prober(hwnd: HWND, width: u32, height: u32) -> WinResult<DXGI_SWAP_CHAIN_DESC1> {
+fn prober(width: u32, height: u32) -> WinResult<DXGI_SWAP_CHAIN_DESC1> {
     let width = width.max(1);
     let height = height.max(1);
     unsafe {
+        let hwnd = DropGuard::new(create_color_probe_window()?, |h| _ = DestroyWindow(h));
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
             .inspect_err(|e| error!("probe CreateDXGIFactory2 failed: {e}"))?;
         let record = {
@@ -173,11 +175,10 @@ fn prober(hwnd: HWND, width: u32, height: u32) -> WinResult<DXGI_SWAP_CHAIN_DESC
             Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
             NodeMask: 0,
         };
-        let queue: ID3D12CommandQueue =
-            device
-                .unwrap_unchecked()
-                .CreateCommandQueue(&queue_desc)
-                .inspect_err(|e| error!("probe CreateCommandQueue failed: {e}"))?;
+        let queue: ID3D12CommandQueue = device
+            .ok_or_else(|| DXGI_ERROR_DRIVER_INTERNAL_ERROR)?
+            .CreateCommandQueue(&queue_desc)
+            .inspect_err(|e| error!("probe CreateCommandQueue failed: {e}"))?;
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width,
             Height: height,
@@ -197,7 +198,7 @@ fn prober(hwnd: HWND, width: u32, height: u32) -> WinResult<DXGI_SWAP_CHAIN_DESC
                 .0 as _,
         };
         let swapchain: IDXGISwapChain1 = factory
-            .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
+            .CreateSwapChainForHwnd(&queue, *hwnd, &desc, None, None)
             .inspect_err(|e| error!("probe CreateSwapChainForHwnd failed: {e}"))?;
         swapchain
             .GetDesc1()
@@ -207,23 +208,18 @@ fn prober(hwnd: HWND, width: u32, height: u32) -> WinResult<DXGI_SWAP_CHAIN_DESC
 
 pub(crate) fn probe_swapchain() -> SwapchainProbe {
     *WINDOW_PROBE.get_or_init(|| {
-        let Ok(hwnd) = create_color_probe_window() else {
-            return SwapchainProbe {
-                dimension: None,
-                format: None,
-            };
-        };
-        let hwnd = DropGuard::new(hwnd, |h| unsafe { _ = DestroyWindow(h) });
-        let result = prober(*hwnd, 114, 514).unwrap();
-        SwapchainProbe {
-            dimension: (result.Width != 114 || result.Height != 514).then_some(Extent2D {
-                width: result.Width,
-                height: result.Height,
-            }),
-            format: (result.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
-                .then_some(vk_format_for_dxgi(result.Format))
-                .flatten(),
-        }
+        prober(114, 514).map_or_else(
+            |_| SwapchainProbe::default(),
+            |result| SwapchainProbe {
+                dimension: (result.Width != 114 || result.Height != 514).then_some(Extent2D {
+                    width: result.Width,
+                    height: result.Height,
+                }),
+                format: (result.Format != DXGI_FORMAT_B8G8R8A8_UNORM)
+                    .then(|| vk_format_for_dxgi(result.Format))
+                    .flatten(),
+            },
+        )
     })
 }
 
@@ -583,7 +579,8 @@ unsafe fn create_ready_timeline(
 }
 
 pub(super) fn tearing_supported() -> bool {
-    unsafe {
+    static TEARING_SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *TEARING_SUPPORTED.get_or_init(|| unsafe {
         let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory5>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
             return false;
         };
@@ -596,7 +593,7 @@ pub(super) fn tearing_supported() -> bool {
             )
             .is_ok()
             && supported.as_bool()
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
