@@ -672,10 +672,11 @@ extern "system" fn setup(_: *mut c_void) -> u32 {
         ConfigSource::NoFile => info!("Config file not found, using default values"),
     }
     info!(
-        "effective min_image_count={}, max_frame_latency={}, profile={}",
+        "effective min_image_count={}, max_frame_latency={}, profile={}, virtual_acquire={}",
         configured_min_image_count(),
         configured_max_frame_latency(),
-        CONFIG.profile
+        CONFIG.profile,
+        vk::VIRTUAL_ACQUIRE_ENABLED
     );
 
     info!("attempting to load zink opengl32.dll");

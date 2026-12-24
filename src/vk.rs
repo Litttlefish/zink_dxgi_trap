@@ -54,6 +54,7 @@ fn queue_lock(queue: Queue) -> &'static Mutex<()> {
         .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
 }
 
+pub(crate) const VIRTUAL_ACQUIRE_ENABLED: bool = false;
 const VIRTUAL_SEMAPHORE_SLOTS: usize = 8;
 static VIRTUAL_ACQUIRE: LazyLock<CachePadded<[AtomicU64; VIRTUAL_SEMAPHORE_SLOTS]>> =
     LazyLock::new(|| CachePadded::from(std::array::from_fn(|_| AtomicU64::default())));
@@ -436,6 +437,9 @@ unsafe fn real_submit_without_virtual_waits(
 ) -> VkResult {
     let real = unsafe { *QUEUE_SUBMIT.get().unwrap_unchecked() };
     if submit_count == 0 || p_submits.is_null() {
+        return unsafe { real(queue, submit_count, p_submits, fence) };
+    }
+    if !VIRTUAL_ACQUIRE_ENABLED {
         return unsafe { real(queue, submit_count, p_submits, fence) };
     }
     let submits = unsafe { std::slice::from_raw_parts(p_submits, submit_count as usize) };
@@ -1368,7 +1372,8 @@ unsafe extern "system" fn acquire_next_image(
     let signal = (semaphore != vk::Semaphore::null()).then_some(semaphore);
     let app_fence = (fence != vk::Fence::null()).then_some(fence);
     let signal_started = metrics::start();
-    let virtual_acquire = app_fence.is_none() && signal.is_some_and(virtual_acquire_mark);
+    let virtual_acquire =
+        VIRTUAL_ACQUIRE_ENABLED && app_fence.is_none() && signal.is_some_and(virtual_acquire_mark);
     let signal_result = if virtual_acquire {
         Ok(())
     } else {
